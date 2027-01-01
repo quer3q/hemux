@@ -1,0 +1,828 @@
+namespace web
+
+// The Overview: the stream and the digits since hemux started, then the chart and the lists.
+
+/// The queries of `c` by what became of them: upstream (failed ones too), cached, local, blocked.
+pub fn parts_of(c: Count) -> Vec<u64> {
+    let other = c.b + c.cached + c.own
+    [if c.q > other { c.q - other } else { 0 }, c.cached, c.own, c.b]
+}
+
+priv fn gate_id(i: u64) -> str { match i { 0 => "up", 1 => "cache", 2 => "local", _ => "blocked" } }
+priv fn gate_name(i: u64) -> str { match i { 0 => "Upstream", 1 => "Cached", 2 => "Local", _ => "Blocked" } }
+priv fn gate_fill(i: u64) -> str { match i { 0 => "g-up", 1 => "g-cache", 2 => "g-local", _ => "g-stop" } }
+priv fn gate_tone(i: u64) -> str { match i { 0 => "", 1 => "tone-cache", 2 => "tone-local", _ => "tone-stop" } }
+
+/// Names of one kind in the server's short table, and how many usable ones a list needs.
+priv const NAMES_TOP: u64 = 24
+priv const NAMES_NEEDED: u64 = 8
+
+pub fn App.show_local(a: App) -> bool { a.cfg.flag("dashboard.show_local") }
+
+/// The parts of `c` that the pictures draw: own answers only while they are shown.
+pub fn App.parts(a: App, c: Count) -> Vec<u64> {
+    let v = parts_of(c)
+    if !a.show_local() { v[2] = 0 }
+    v
+}
+
+/// Whether a list or the log leaves `name` out.
+pub fn App.hidden_name(a: App, name: str) -> bool { !a.show_local() && local_name(name) }
+
+/// The queries of a name that count: without hemux's own answers while those are hidden.
+pub fn App.shown_count(a: App, n: Name) -> u64 {
+    if !a.show_local() { n.count - n.own } else { n.count }
+}
+
+/// The sites of span `s` that the stream draws, the most asked upstream and from the cache first.
+priv fn App.top_sites(a: App, s: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.spans[s].names.len() {
+        if !a.spans[s].names[i].blocked && a.spans[s].names[i].upstream + a.spans[s].names[i].cached > 0 && !a.hidden_name(a.spans[s].names[i].name) { out.push(i) }
+    }
+    out.sort_by_key { i => std.u64.MAX - a.spans[s].names[i].upstream - a.spans[s].names[i].cached }
+    out
+}
+
+/// A picked site by part: its blocked queries are counted in the blocked names.
+priv fn App.site_parts(a: App, s: u64, i: u64) -> Vec<u64> {
+    let blocked = a.spans[s].names[i].stops
+    for k in 0..a.spans[s].names.len() {
+        if a.spans[s].names[k].blocked && a.spans[s].names[k].name == a.spans[s].names[i].name { blocked += a.spans[s].names[k].stops }
+    }
+    [a.spans[s].names[i].upstream, a.spans[s].names[i].cached, if !a.show_local() { 0 } else { a.spans[s].names[i].own }, blocked]
+}
+
+/// Whether own answers and local names leave too few of the server's short table: its long one
+/// (the traffic map's) is asked for then. A name that is missing there has at most the count of the
+/// last one, so only names with that many are sure to be on top.
+// shortcut: the long table is up to 15 KB a span and can push a later table out of a 64 KB answer.
+pub fn App.wide(a: App, s: u64) -> bool {
+    for blocked in [false, true] {
+        let all: Vec<u64> = []
+        for i in 0..a.spans[s].names.len() {
+            if a.spans[s].names[i].blocked == blocked { all.push(i) }
+        }
+        if all.len() < NAMES_TOP { continue }
+        all.sort_by_key { i => std.u64.MAX - a.spans[s].names[i].count }
+        let least = std.num.max(a.spans[s].names[all[NAMES_TOP - 1]].count, 1)
+        let usable: u64 = 0
+        for k in 0..NAMES_TOP {
+            let i = all[k]
+            let v = if blocked { a.spans[s].names[i].stops } else { a.spans[s].names[i].upstream + a.spans[s].names[i].cached }
+            if v >= least && !a.hidden_name(a.spans[s].names[i].name) { usable += 1 }
+        }
+        if usable < NAMES_NEEDED { return true }
+    }
+    false
+}
+
+/// One stream on the left: a site, a device or an address, and its queries by part (see `parts_of`).
+pub struct Lane {
+    pub name: str,
+    pub q: u64 = 0,
+    pub v: Vec<u64>,
+    // The last lane: what the others leave, and how many share it (0: not known).
+    pub rest: bool = false,
+    pub of: u64 = 0,
+    pub cut: bool = false,
+    // A lane of a client or a device: its address, and the device (255: none).
+    pub ip: str = "",
+    pub hi: u64 = 0,
+    pub lo: u64 = 0,
+    pub dev: u64 = 255,
+    // Where it starts, how much its bands are shrunk there, and for each part the height at the
+    // gate and the middle at both ends.
+    b0: f64 = 0.0,
+    k: f64 = 0.0,
+    h: Vec<f64> = [],
+    a: Vec<f64> = [],
+    b: Vec<f64> = [],
+}
+
+/// A part of the middle line.
+struct Gate {
+    id: u64,
+    v: u64,
+    y: f64 = 0.0,
+    h: f64 = 0.0,
+}
+
+/// One upstream on the right; `of` holds all of them when they share a bundle.
+struct Exit {
+    upstream: u64,
+    of: Vec<u64> = [],
+    v: u64,
+    b0: f64 = 0.0,
+    b: f64 = 0.0,
+    h: f64 = 0.0,
+    end: f64 = 0.0,
+}
+
+/// One thread of a bundle: where it meets the middle line.
+struct Thread {
+    b: f64,
+    h: f64,
+    tone: str,
+}
+
+/// A bundle has one dot for each that shares it, up to this many.
+priv const MAX_DOTS: u64 = 22
+
+struct Geo {
+    tall: bool,
+    from: f64,
+    wall: f64,
+    to: f64,
+    a: f64,
+    b: f64,
+    lanes: Vec<Lane>,
+    gates: Vec<Gate>,
+    exits: Vec<Exit>,
+}
+
+priv fn most_asked(mut v: Vec<Lane>) {
+    v.sort_by_key { l => std.u64.MAX - l.q }
+}
+
+/// The devices and every address without one, as span `s` counted them, the busiest first.
+pub fn App.who_lanes(a: App, s: u64) -> Vec<Lane> {
+    let out: Vec<Lane> = []
+    for i in 0..a.spans[s].who.len() {
+        let hi = a.spans[s].who[i].hi
+        let lo = a.spans[s].who[i].lo
+        let v: Vec<u64> = [a.spans[s].who[i].upstream, a.spans[s].who[i].cached, a.spans[s].who[i].own, a.spans[s].who[i].b]
+        let q = v[0] + v[1] + v[2] + v[3]
+        let dev = a.dev_of(hi, lo)
+        let found = false
+        for g in 0..out.len() {
+            if dev != 255 && out[g].dev == dev {
+                let l = out.items.slice_mut(g, g + 1)
+                l[0].q += q
+                for k in 0..4u64 { l[0].v[k] += v[k] }
+                found = true
+            }
+        }
+        if !found { out.push(Lane { name: a.client_name(hi, lo), q, v: move v, ip: a.spans[s].who[i].addr.clone(), hi, lo, dev }) }
+    }
+    most_asked(mut out)
+    out
+}
+
+/// The first `n` lanes of span `s`, or one less and the bundle of the others, whose parts add up
+/// to those of `total`.
+pub fn App.lanes(a: App, s: u64, n: u64, total: Count) -> Vec<Lane> {
+    let out: Vec<Lane> = []
+    let name = "All other sites"
+    let of: u64 = 0
+    if a.has_clients() {
+        let all: Vec<Lane> = []
+        for l in move a.who_lanes(s) {
+            let lane = move l
+            if !a.show_local() {
+                lane.q -= lane.v[2]
+                lane.v[2] = 0
+            }
+            if lane.q > 0 { all.push(move lane) }
+        }
+        most_asked(mut all)
+        let room = if all.len() <= n { n } else { n - 1 }
+        of = all.len().saturating_sub(room)
+        name = if of == 0 { "All other devices" } else { "$of other devices" }
+        for l in move all {
+            if out.len() < room { out.push(move l) }
+        }
+    } else {
+        let order = a.top_sites(s)
+        for k in 0..std.num.min(order.len(), n - 1) {
+            let i = order[k]
+            let v = a.site_parts(s, i)
+            out.push(Lane { name: a.spans[s].names[i].name.clone(), q: v[0] + v[1] + v[2] + v[3], v: move v, cut: (a.spans[s].names[i].flags & 1) != 0 })
+        }
+        of = order.len() - out.len()
+    }
+    // Names and clients are counted roughly: no lane takes more than is left of the total, so the
+    // parts in the middle show the same numbers as the digits.
+    let left = a.parts(total)
+    for i in 0..out.len() {
+        let l = out.items.slice_mut(i, i + 1)
+        for k in 0..4u64 {
+            l[0].v[k] = std.num.min(l[0].v[k], left[k])
+            left[k] -= l[0].v[k]
+        }
+    }
+    let q = left[0] + left[1] + left[2] + left[3]
+    if q > 0 { out.push(Lane { name, q, v: move left, rest: true, of }) }
+    out
+}
+
+priv fn App.geometry(a: App) -> Geo {
+    let tall = a.narrow()
+    let big_a = if tall { 600.0 } else { 1200.0 }
+    let big_b = if tall { 360.0 } else { 350.0 }
+    let pad = if tall { 8.0 } else { 16.0 }
+    let lanes = a.lanes(ALL, if tall { 4 } else if a.has_clients() { 6 } else { 7 }, a.since)
+    let gates: Vec<Gate> = []
+    let q = 0.0
+    for g in 0..4u64 {
+        let v: u64 = 0
+        for i in 0..lanes.len() { v += lanes[i].v[g] }
+        if v > 0 { gates.push(Gate { id: g, v }) }
+        q += v.to_f64()
+    }
+    if q < 1.0 { q = 1.0 }
+    // Every part keeps room for its own label, however small it is.
+    let gap = 10.0
+    let room = big_b - 2.0 * pad - (if gates.len() > 1 { gap * (gates.len() - 1).to_f64() } else { 0.0 })
+    let least = if tall { 0.0 } else { 38.0 }
+    let spare = room
+    let big = q
+    for g in 0..gates.len() {
+        if room * gates[g].v.to_f64() / q < least {
+            spare -= least
+            big -= gates[g].v.to_f64()
+        }
+    }
+    if big < 1.0 { big = 1.0 }
+    // How high one query is at each gate, and how far the gate is filled.
+    let per: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    let fill: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    let y = pad
+    for i in 0..gates.len() {
+        let g = gates.items.slice_mut(i, i + 1)
+        let v = g[0].v.to_f64()
+        g[0].h = if room * v / q < least { least } else { spare * v / big }
+        g[0].y = y
+        per[g[0].id] = g[0].h / v
+        fill[g[0].id] = y
+        y += g[0].h + gap
+    }
+    // The bundle is higher than one lane.
+    let bundled = !tall && lanes.len() > 1 && lanes[lanes.len() - 1].rest
+    let cell = (big_b - 2.0 * pad) / (std.num.max(lanes.len(), 1).to_f64() + (if bundled { 0.75 } else { 0.0 }))
+    let widest = 1.0
+    for i in 0..lanes.len() {
+        let h = 0.0
+        for g in 0..4u64 { h += lanes[i].v[g].to_f64() * per[g] }
+        widest = std.f64.max(widest, h)
+    }
+    let k = std.f64.min(1.0, cell * 0.66 / widest)
+    for i in 0..lanes.len() {
+        let l = lanes.items.slice_mut(i, i + 1)
+        let h: Vec<f64> = []
+        let sum = 0.0
+        for g in 0..4u64 {
+            h.push(l[0].v[g].to_f64() * per[g])
+            sum += h[g]
+        }
+        l[0].b0 = pad + (i.to_f64() + (if bundled && l[0].rest { 0.875 } else { 0.5 })) * cell
+        l[0].k = k
+        let at = l[0].b0 - sum * k / 2.0
+        for g in 0..4u64 {
+            l[0].a.push(at + h[g] * k / 2.0)
+            l[0].b.push(fill[g] + h[g] / 2.0)
+            at += h[g] * k
+            fill[g] += h[g]
+        }
+        l[0].h = move h
+    }
+    // Only upstreams that answered something.
+    let exits: Vec<Exit> = []
+    let answers = 0.0
+    for i in 0..a.ups.len() {
+        if i < a.spans[ALL].sum.len() && a.spans[ALL].sum[i].answers > 0 {
+            exits.push(Exit { upstream: i, v: a.spans[ALL].sum[i].answers })
+            answers += a.spans[ALL].sum[i].answers.to_f64()
+        }
+    }
+    let most: u64 = if tall { 4 } else { 5 }
+    if exits.len() > most {
+        exits.sort_by_key { e => std.u64.MAX - e.v }
+        let few: Vec<Exit> = []
+        let of: Vec<u64> = []
+        let v: u64 = 0
+        for e in move exits {
+            if few.len() + 1 < most {
+                few.push(move e)
+            } else {
+                of.push(e.upstream)
+                v += e.v
+            }
+        }
+        few.push(Exit { upstream: of[0], of: move of, v })
+        exits = move few
+    }
+    let up_y = pad
+    let up_h = 0.0
+    for i in 0..gates.len() {
+        if gates[i].id == 0 {
+            up_y = gates[i].y
+            up_h = gates[i].h
+        }
+    }
+    let n = exits.len()
+    let x = up_y
+    for i in 0..n {
+        let e = exits.items.slice_mut(i, i + 1)
+        let spot = if tall { (i.to_f64() + 0.5) / n.to_f64() } else if n == 1 { 0.3 } else { 0.13 + i.to_f64() * std.f64.min(0.26, 0.74 / (n - 1).to_f64()) }
+        e[0].b = big_b * spot
+        e[0].h = up_h * e[0].v.to_f64() / answers
+        e[0].b0 = x + e[0].h / 2.0
+        x += e[0].h
+        e[0].end = std.f64.min(std.f64.max(3.0, e[0].h), if tall { 90.0 } else { 78.0 })
+    }
+    Geo { tall, from: if tall { 74.0 } else { 226.0 }, wall: if tall { 286.0 } else { 560.0 }, to: if tall { 520.0 } else if a.width <= 1200 { 900.0 } else { 1000.0 }, a: big_a, b: big_b, lanes: move lanes, gates: move gates, exits: move exits }
+}
+
+/// The point `a` along the stream and `b` across it: the stream runs down on a phone.
+priv fn Geo.pt(g: Geo, a: f64, b: f64) -> str {
+    if g.tall { "${f1(b)} ${f1(a)}" } else { "${f1(a)} ${f1(b)}" }
+}
+
+priv fn Geo.curve(g: Geo, a0: f64, b0: f64, a1: f64, b1: f64) -> str {
+    let m = (a0 + a1) / 2.0
+    "M${g.pt(a0, b0)}C${g.pt(m, b0)} ${g.pt(m, b1)} ${g.pt(a1, b1)}"
+}
+
+priv fn Geo.band(g: Geo, a0: f64, b0: f64, h0: f64, a1: f64, b1: f64, h1: f64, cls: str) -> str {
+    let m = (a0 + a1) / 2.0
+    let x = h0 / 2.0
+    let y = h1 / 2.0
+    "<path class=\"$cls\" d=\"M${g.pt(a0, b0 - x)}C${g.pt(m, b0 - x)} ${g.pt(m, b1 - y)} ${g.pt(a1, b1 - y)}L${g.pt(a1, b1 + y)}C${g.pt(m, b1 + y)} ${g.pt(m, b0 + x)} ${g.pt(a0, b0 + x)}Z\"/>"
+}
+
+priv fn Geo.text(g: Geo, a: f64, b: f64, cls: str, body: str, anchor: str, dy: f64) -> str {
+    let x = if g.tall { b } else { a }
+    let y = if g.tall { a } else { b }
+    "<text class=\"$cls\" x=\"${f1(x)}\" y=\"${f1(y + dy)}\" text-anchor=\"$anchor\">$body</text>"
+}
+
+/// Many small ones as one picture: a dot each, up to `MAX_DOTS`, and thin threads to the middle line.
+priv fn Geo.bundle(g: Geo, v: Vec<Thread>, dots: u64, a0: f64, mid: f64, a1: f64) -> str {
+    let n = std.num.min(dots, v.len())
+    let room = std.f64.min(if g.tall { 74.0 } else { 68.0 }, n.to_f64() * 12.0)
+    let step = if a1 > a0 { 9.0 } else { -9.0 }
+    let s = ""
+    let seeds = ""
+    let last = MAX_DOTS
+    for k in 0..v.len() {
+        let d = k * n / v.len()
+        let at = a0 + (d % 3).to_f64() * step
+        let b = mid - room / 2.0 + (d.to_f64() + 0.5) * room / n.to_f64()
+        s.push(g.band(at, b, 1.6, a1, v[k].b, std.f64.max(0.8, v[k].h * 0.86), "thread ${v[k].tone}"))
+        if d != last { seeds.push("<circle class=\"seed ${v[k].tone}\" cx=\"${f1(if g.tall { b } else { at })}\" cy=\"${f1(if g.tall { at } else { b })}\" r=\"2.7\"/>") }
+        last = d
+    }
+    "$s$seeds"
+}
+
+/// The threads of the last lane: each part of it gets its share of them, and at least one.
+priv fn Geo.lane_threads(g: Geo, l: Lane, dots: u64) -> Vec<Thread> {
+    let all = 0.0
+    let big: u64 = 0
+    for t in 0..4u64 {
+        all += l.h[t]
+        if l.h[t] > l.h[big] { big = t }
+    }
+    let n: Vec<u64> = []
+    let sum: u64 = 0
+    for t in 0..4u64 {
+        n.push(if l.v[t] == 0 { 0 } else { std.num.max(1, (dots.to_f64() * l.h[t] / all).to_u64()) })
+        sum += n[t]
+    }
+    if sum < dots { n[big] += dots - sum }
+    let out: Vec<Thread> = []
+    for t in 0..4u64 {
+        let h = l.h[t] / std.num.max(n[t], 1).to_f64()
+        for k in 0..n[t] { out.push(Thread { b: l.b[t] - l.h[t] / 2.0 + (k.to_f64() + 0.5) * h, h, tone: gate_tone(t) }) }
+    }
+    out
+}
+
+/// One thread for each upstream of the bundle; those past `MAX_DOTS` share the last one.
+priv fn App.exit_threads(a: App, e: Exit) -> Vec<Thread> {
+    let out: Vec<Thread> = []
+    let y = e.b0 - e.h / 2.0
+    for i in e.of {
+        let h = e.h * a.spans[ALL].sum[i].answers.to_f64() / e.v.to_f64()
+        if out.len() == MAX_DOTS {
+            let last = out.items.slice_mut(MAX_DOTS - 1, MAX_DOTS)
+            last[0].b += h / 2.0
+            last[0].h += h
+        } else {
+            out.push(Thread { b: y + h / 2.0, h, tone: if a.ups[i].up { "" } else { "tone-stop" } })
+        }
+        y += h
+    }
+    out
+}
+
+priv fn others_open(kind: str, label: str) -> str {
+    "<g class=\"lane\" tabindex=\"0\" role=\"button\" aria-haspopup=\"dialog\" data-act=\"others\" data-arg=\"$kind\" aria-label=\"$label, show them\">"
+}
+
+/// The popup of a bundle: the next six in it.
+pub fn App.others_card(a: App) -> str {
+    let g = a.geometry()
+    let rows = ""
+    let left: u64 = 6
+    if a.others == "upstreams" {
+        for i in 0..g.exits.len() {
+            for u in g.exits[i].of {
+                if left == 0 { break }
+                left -= 1
+                rows.push("<li><span class=\"clip mono grow\">${esc(upstream_host(a.ups[u].url))}</span><span class=\"num\">${if a.ups[u].up { n0(a.spans[ALL].sum[u].answers) } else { "down" }}</span></li>")
+            }
+        }
+    } else if a.others == "devices" {
+        let all = a.who_lanes(ALL)
+        for i in 0..all.len() {
+            if left == 0 { break }
+            let q = all[i].q - (if a.show_local() { 0 } else { all[i].v[2] })
+            if q == 0 || g.has_lane(all[i].name) { continue }
+            left -= 1
+            rows.push(others_row("client", all[i].ip, all[i].name, q))
+        }
+    } else {
+        for i in a.top_sites(ALL) {
+            if left == 0 { break }
+            let name = a.spans[ALL].names[i].name.clone()
+            if g.has_lane(name) { continue }
+            left -= 1
+            rows.push(others_row("find", name, if (a.spans[ALL].names[i].flags & 1) != 0 { "…$name" } else { name.clone() }, a.spans[ALL].names[i].upstream + a.spans[ALL].names[i].cached))
+        }
+    }
+    if rows == "" { return "" }
+    let go = match a.others { "upstreams" => "#upstreams\">Open Upstreams", "devices" => "#devices\">Open Devices", _ => "#insights/traffic\">Open the Traffic map" }
+    let what = if a.others == "upstreams" { "answers" } else { "queries" }
+    "<div class=\"card others\"><b>All other ${a.others}</b><p class=\"dim\">The next with the most $what:</p><ol>$rows</ol><div class=\"tools end\"><a class=\"btn\" href=\"$go</a></div></div>"
+}
+
+priv fn others_row(act: str, arg: str, name: str, q: u64) -> str {
+    "<li><button type=\"button\" class=\"quiet\" data-act=\"$act\" data-arg=\"${esc(arg)}\"><span class=\"clip grow\">${esc(name)}</span><span class=\"num\">${n0(q)}</span></button></li>"
+}
+
+priv fn Geo.has_lane(g: Geo, name: str) -> bool {
+    for i in 0..g.lanes.len() {
+        if !g.lanes[i].rest && g.lanes[i].name == name { return true }
+    }
+    false
+}
+
+/// A response time for a chip.
+priv fn brief(us: u64) -> str {
+    if us > 0 && us < 1000 { "<1 ms" } else if us >= 999_500 { "${f1(ratio(us, 1_000_000))} s" } else { quantile(us) }
+}
+
+priv fn App.stream_svg(a: App) -> str {
+    let g = a.geometry()
+    let w = if g.tall { g.b } else { g.a }
+    let h = if g.tall { g.a } else { g.b }
+    let local = if !a.show_local() { "" } else { ", ${n0(a.since.own)} local" }
+    let q = a.since.q - (if !a.show_local() { std.num.min(a.since.own, a.since.q) } else { 0 })
+    let s = "<svg class=\"stream-svg\" viewBox=\"0 0 ${f1(w)} ${f1(h)}\" role=\"group\" aria-label=\"Queries since hemux started: ${n0(q)}, ${n0(a.since.b)} blocked, ${n0(a.since.cached)} from the cache$local.\">"
+    for i in 0..g.lanes.len() {
+        let l = g.lanes.view_of()[i..i + 1]
+        let name = l[0].name.clone()
+        if l[0].rest {
+            let dots = std.num.min(std.num.max(l[0].of, 1), MAX_DOTS)
+            s.push(others_open(if a.has_clients() { "devices" } else { "sites" }, "$name, ${n0(l[0].q)} queries"))
+            s.push(g.bundle(g.lane_threads(l[0], dots), dots, g.from, l[0].b0, g.wall))
+        } else {
+            let (act, arg): (str, str) = if l[0].ip == "" { ("find", name.clone()) } else { ("client", l[0].ip.clone()) }
+            s.push("<g class=\"lane\" tabindex=\"0\" role=\"link\" data-act=\"$act\" data-arg=\"${esc(arg)}\" aria-label=\"${esc(name)}, ${n0(l[0].q)} queries\">")
+        }
+        for k in 0..g.gates.len() {
+            let t = g.gates[k].id
+            if l[0].h[t] > 0.3 && !l[0].rest { s.push(g.band(g.from, l[0].a[t], std.f64.max(1.5, l[0].h[t] * l[0].k), g.wall, l[0].b[t], l[0].h[t], "band ${gate_tone(t)}")) }
+        }
+        if g.tall {
+            let short = if l[0].rest { if a.has_clients() && l[0].of > 0 { "${l[0].of} others" } else { "All others" } } else if name.starts_with("www.") { name[4..name.len()].clone() } else { name.clone() }
+            s.push(g.text(g.from - 32.0, l[0].b0, "t-name t-small", esc(cut(short, if a.has_clients() { 14 } else { 11 })), "middle", 5.0))
+            s.push(g.text(g.from - 14.0, l[0].b0, "t-num", kn(l[0].q), "middle", 5.0))
+        } else {
+            // Up to 75rem the names are set larger (style.css), so less of them fits.
+            s.push(g.text(g.from - 14.0, l[0].b0, "t-name", esc(cut(name, if a.width <= 1200 { 18 } else { 24 })), "end", -3.0))
+            s.push(g.text(g.from - 14.0, l[0].b0, "t-num", kn(l[0].q), "end", 14.0))
+        }
+        s.push("</g>")
+    }
+    for i in 0..g.exits.len() {
+        let e = g.exits.view_of()[i..i + 1]
+        if e[0].of.len() > 0 {
+            s.push(others_open("upstreams", "${e[0].of.len()} other upstreams, ${n0(e[0].v)} answers"))
+            let v = a.exit_threads(e[0])
+            s.push(g.bundle(v, v.len(), g.to, e[0].b, g.wall + 14.0))
+            let down: u64 = 0
+            for u in e[0].of {
+                if !a.ups[u].up { down += 1 }
+            }
+            if g.tall {
+                s.push(g.text(g.to + 20.0, e[0].b, "t-name t-small", "${e[0].of.len()} others", "middle", 5.0))
+                s.push(g.text(g.to + 38.0, e[0].b, "t-num", kn(e[0].v), "middle", 5.0))
+            } else {
+                s.push(g.text(g.to + 14.0, e[0].b, "t-name", "${e[0].of.len()} other upstreams", "start", -3.0))
+                s.push(g.text(g.to + 14.0, e[0].b, "t-num", "${kn(e[0].v)}${if down > 0 { ", $down down" } else { "" }}", "start", 15.0))
+            }
+            s.push("</g>")
+        } else if e[0].h > 0.3 { s.push(g.band(g.wall + 14.0, e[0].b0, e[0].h, g.to, e[0].b, e[0].end, if a.ups[e[0].upstream].up { "band" } else { "band tone-stop" })) }
+    }
+    s.push("<g id=\"dots\" data-key=\"dots\" data-keep></g>")
+    // Phone: the labels sit side by side under the line, kept apart from each other.
+    let next = 40.0
+    for i in 0..g.gates.len() {
+        let t = g.gates[i].id
+        let y = g.gates[i].y
+        let len = std.f64.max(2.0, g.gates[i].h)
+        let mid = y + g.gates[i].h / 2.0
+        let count = kn(g.gates[i].v)
+        s.push("<g class=\"lane gate ${gate_tone(t)}\" tabindex=\"0\" role=\"link\" data-act=\"kind-log\" data-arg=\"${gate_id(t)}\" aria-label=\"${gate_name(t)}, ${n0(g.gates[i].v)}, show them in the log\">")
+        let x = if g.tall { y } else { g.wall }
+        let top = if g.tall { g.wall } else { y }
+        s.push("<rect id=\"n-${gate_id(t)}\" class=\"${gate_fill(t)}\" x=\"${f1(x)}\" y=\"${f1(top)}\" width=\"${f1(if g.tall { len } else { 14.0 })}\" height=\"${f1(if g.tall { 14.0 } else { len })}\" rx=\"5\"/>")
+        if g.tall {
+            let last = g.b - 40.0 - 82.0 * (g.gates.len() - 1 - i).to_f64()
+            let b = std.f64.min(std.f64.max(mid, next), last)
+            next = b + 82.0
+            s.push(g.text(g.wall + 34.0, b, "t-name t-small t-gate", gate_name(t), "middle", 5.0))
+            s.push(g.text(g.wall + 50.0, b, "t-num", count, "middle", 5.0))
+        } else {
+            s.push(g.text(g.wall + 28.0, mid, "t-name t-gate", gate_name(t), "start", -2.0))
+            s.push(g.text(g.wall + 28.0, mid, "t-num", count, "start", 15.0))
+        }
+        s.push("</g>")
+    }
+    if a.paused_s > 0 && !g.tall { s.push(g.text(g.wall + 28.0, g.b - 8.0, "t-same", "not blocking, ${countdown(a.paused_s)}", "start", 0.0)) }
+    for i in 0..g.exits.len() {
+        let e = g.exits.view_of()[i..i + 1]
+        if e[0].of.len() > 0 { continue }
+        let host = esc(cut(upstream_host(a.ups[e[0].upstream].url), if g.tall { 14 } else { 24 }))
+        let up = a.ups[e[0].upstream].up
+        let p50 = brief(a.spans[ALL].sum[e[0].upstream].p50_us)
+        let p99 = brief(a.spans[ALL].sum[e[0].upstream].p99_us)
+        if g.tall {
+            s.push(g.text(g.to + 20.0, e[0].b, "t-name t-small", host, "middle", 5.0))
+            s.push(g.text(g.to + 38.0, e[0].b, "t-num", if up { kn(e[0].v) } else { "down" }, "middle", 5.0))
+            if up {
+                let half = if p99.ends_with(" ms") && p50.ends_with(" ms") { p50[0..p50.len() - 3].clone() } else { p50.clone() }
+                s.push(g.text(g.to + 55.0, e[0].b, "t-num t-small", "${esc(half)} / ${esc(p99)}", "middle", 5.0))
+            }
+        } else {
+            s.push(g.text(g.to + 14.0, e[0].b, "t-name", host, "start", -3.0))
+            s.push(g.text(g.to + 14.0, e[0].b, "t-num", if up { "<tspan class=\"t-strong\">${kn(e[0].v)}</tspan>" } else { "down, trying again" }, "start", 16.0))
+            if up {
+                // As in style.css, up to 75rem everything is set larger.
+                let mid = a.width <= 1200
+                let x = g.to + (if mid { 66.0 } else { 56.0 })
+                for q in [("p50", p50.clone()), ("p99", p99.clone())] {
+                    let w = 14.0 + (if mid { 8.8 } else { 6.6 }) * (q.1.len() + 4).to_f64()
+                    let high = if mid { 26.0 } else { 20.0 }
+                    s.push("<rect class=\"chip\" x=\"${f1(x)}\" y=\"${f1(e[0].b + 12.0 - high / 2.0)}\" width=\"${f1(w)}\" height=\"${f1(high)}\" rx=\"${f1(high / 2.0)}\"/>")
+                    s.push(g.text(x + w / 2.0, e[0].b, "t-num t-chip", "<tspan class=\"t-lab\">${q.0}</tspan> ${esc(q.1)}", "middle", 16.0))
+                    x += w + 4.0
+                }
+            }
+        }
+    }
+    s.push("</svg>")
+    s
+}
+
+/// One moving cell for each new query of the log, spread over the 2 s until the next.
+pub fn App.stream_cells(mut a: App, fresh: Vec<u64>) {
+    let n = fresh.len()
+    if n == 0 || !a.logged_in { return }
+    let g = a.geometry()
+    if g.lanes.len() == 0 { return }
+    let step = 2000 / n
+    for k in 0..std.num.min(n, 140) {
+        let row = fresh[k]
+        let name = a.rows[row].name.clone()
+        let result = a.rows[row].result
+        if result == 3 && !a.show_local() { continue }
+        let part: u64 = match result { 0 => 1, 2 => 3, 3 => 2, _ => 0 }
+        let clients = a.has_clients()
+        let hi = a.rows[row].hi
+        let lo = a.rows[row].lo
+        let dev = if clients { a.dev_of(hi, lo) } else { 255 }
+        // What has no lane of its own goes with the bundle, the last one; without one it is not drawn.
+        let lane = g.lanes.len() - 1
+        let found = false
+        for i in 0..g.lanes.len() {
+            let l = g.lanes.view_of()[i..i + 1]
+            if l[0].rest || l[0].h[part] <= 0.0 { continue }
+            let mine = if !clients { l[0].name == name || (l[0].cut && name.ends_with(l[0].name)) } else if l[0].dev != 255 { dev == l[0].dev } else { l[0].hi == hi && l[0].lo == lo }
+            if mine {
+                lane = i
+                found = true
+            }
+        }
+        if !found && !g.lanes[lane].rest { continue }
+        let l = g.lanes.view_of()[lane..lane + 1]
+        if l[0].h[part] <= 0.0 { continue }
+        // Spread across the band by the query's number: no random source here.
+        let j = ((a.rows[row].seq * 61 % 100).to_f64() / 100.0 - 0.5) * 0.75
+        let own = part != 0
+        let tone = if own { gate_tone(part) } else { "plain" }
+        let first = "$tone ${1200 + a.rows[row].seq * 37 % 400} ${k * step} ${g.curve(g.from, l[0].a[part] + j * l[0].h[part] * l[0].k, g.wall - (if own { 5.0 } else { 0.0 }), l[0].b[part] + j * l[0].h[part])}"
+        let next = "!n-${gate_id(part)}"
+        if result == 1 {
+            for i in 0..g.exits.len() {
+                let e = g.exits.view_of()[i..i + 1]
+                if e[0].upstream == a.rows[row].upstream || e[0].of.contains(a.rows[row].upstream) { next = "plain 1500 ${g.curve(g.wall + 14.0, e[0].b0 + j * e[0].h, g.to, e[0].b + j * e[0].end)}" }
+            }
+        }
+        a.cmd("cell", first, next)
+    }
+}
+
+priv fn fact(label: str, value: str, share: str) -> str { "<div><dt>$label</dt><dd>$value$share</dd></div>" }
+
+priv fn share(text: str) -> str { "<span class=\"share num\">$text</span>" }
+
+/// The three blocks of digits; counts and traffic are since hemux started.
+priv fn App.blocks(a: App) -> str {
+    let q = a.since.q - (if !a.show_local() { std.num.min(a.since.own, a.since.q) } else { 0 })
+    let cache_len: u64 = 0
+    let cache_max: u64 = 0
+    let rss: u64 = 0
+    let cpu: u64 = 0
+    let started: u64 = 0
+    if a.info is .Some(i) {
+        cache_len = i.cache_len
+        cache_max = i.cache_max
+        rss = i.rss
+        cpu = i.cpu_permille
+        started = i.started
+    }
+    let up = if a.data_now > started { (a.data_now - started) / 1000 } else { 0 }
+    let h = "<div class=\"blocks\"><dl class=\"block\" aria-label=\"Queries since hemux started\">"
+    h.push(fact("Queried", odo(kn(q), "q"), ""))
+    h.push(fact("Blocked", odo(kn(a.since.b), "b"), share(pct(a.since.b, q))))
+    h.push(fact("Cached", odo(kn(a.since.cached), "c"), share(pct(a.since.cached, q))))
+    h.push("</dl><dl class=\"block\" aria-label=\"Traffic and cache\">")
+    h.push(fact("Traffic", odo(mb(a.since.bytes_in + a.since.bytes_out), "t"), ""))
+    h.push(fact("Cache size", odo(kn(cache_len), "n"), share("of ${kn(cache_max)}")))
+    h.push("</dl><dl class=\"block\" aria-label=\"This hemux\">")
+    h.push(fact("CPU", odo("${f1(ratio(cpu, 10))}%", "p"), ""))
+    h.push(fact("Memory", "<a class=\"plain\" href=\"#insights/memory\" aria-label=\"${mb(rss)}, see what uses it\">${odo(mb(rss), "m")}</a>", ""))
+    h.push(fact("Uptime", "<span class=\"num\">${dur(up)}</span>", ""))
+    h.push("</dl></div>")
+    h
+}
+
+priv fn App.query_chart(a: App) -> str {
+    let s = a.span_of("chart")
+    let traffic = a.day_traffic
+    let hide = !a.show_local()
+    // Own answers are the last series, so that the others keep their places without it.
+    let parts: Vec<Series> = if traffic { [Series { cls: "c-pass", v: [] }, Series { cls: "c-dim", v: [] }] } else { [Series { cls: "g-up", v: [] }, Series { cls: "g-cache", v: [] }, Series { cls: "g-stop", v: [] }] }
+    if !traffic && !hide { parts.push(Series { cls: "g-local", v: [] }) }
+    let most: u64 = 1
+    let tips: Vec<str> = []
+    for i in 0..a.spans[s].count.len() {
+        if traffic {
+            let out = a.spans[s].count[i].bytes_out
+            let inb = a.spans[s].count[i].bytes_in
+            parts[0].v.push(out)
+            parts[1].v.push(inb)
+            most = std.num.max(most, out + inb)
+            tips.push("${mb(out)} sent to devices, ${mb(inb)} received")
+        } else {
+            let q = a.spans[s].count[i].q
+            let up = a.spans[s].count[i].upstream()
+            let c = a.spans[s].count[i].cached
+            let own = a.spans[s].count[i].own
+            let b = a.spans[s].count[i].b
+            parts[0].v.push(up)
+            parts[1].v.push(c)
+            parts[2].v.push(b)
+            if !hide { parts[3].v.push(own) }
+            let total = if hide { q - std.num.min(own, q) } else { q }
+            most = std.num.max(most, total)
+            let local = if hide { "" } else { "${n0(own)} local, " }
+            tips.push("${n0(total)} queries: ${n0(up)} upstream, ${n0(c)} cached, $local${n0(b)} blocked")
+        }
+    }
+    let x = a.axes(s, a.spans[s].count_at, most.to_f64() * 1.06, if traffic { "b" } else { "n" }, 280)
+    a.chart(x, stack_bars(x, parts), tips, if traffic { "DNS traffic" } else { "Queries by result" })
+}
+
+/// The last three events inside the chart's span.
+priv fn App.event_list(a: App) -> str {
+    let s = a.span_of("chart")
+    let range = span_slots(s) * span_step(s)
+    let out = ""
+    let shown: u64 = 0
+    let n = a.events.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if shown == 3 || a.events[i].at + range <= a.data_now { continue }
+        out.push("<li><span class=\"num\">${hm(local(a.events[i].at, a.tz))}</span>${esc(a.events[i].text)}</li>")
+        shown += 1
+    }
+    if shown == 0 { return "" }
+    "<ul class=\"events\">$out</ul>"
+}
+
+/// The upstreams with what they answered in the span, and how fast.
+priv fn App.up_table(a: App) -> str {
+    let s = a.span_of("ups")
+    let out = "<table class=\"uptable\"><thead><tr><th>Server</th><th class=\"right\">Answers</th><th class=\"right\">p50</th><th class=\"right\">p99</th></tr></thead><tbody>"
+    for i in 0..a.ups.len() {
+        let up = a.ups[i].up
+        let answers: u64 = 0
+        let p50: u64 = 0
+        let p99: u64 = 0
+        if i < a.spans[s].sum.len() {
+            answers = a.spans[s].sum[i].answers
+            p50 = a.spans[s].sum[i].p50_us
+            p99 = a.spans[s].sum[i].p99_us
+        }
+        let note = if up { "" } else if a.ups[i].note == "" { "<small>Down</small>" } else { "<small>${esc(a.ups[i].note)}</small>" }
+        out.push("<tr><td><span class=\"dotstate ${if up { "ok" } else { "bad" }}\">${icon(if up { "check" } else { "warn" })}<span class=\"sr\">${if up { "Up" } else { "Down" }}</span></span><b class=\"mono\">${esc(upstream_host(a.ups[i].url))}</b>$note</td><td class=\"right num\">${n0(answers)}</td>")
+        for us in [p50, p99] { out.push("<td class=\"right num\">${if us == 0 { "<span class=\"dim\">none</span>" } else { quantile(us) }}</td>") }
+        out.push("</tr>")
+    }
+    out.push("</tbody></table>")
+    out
+}
+
+/// Indexes into the names of span `s` of one kind that are shown, the most asked first.
+pub fn App.ranked(a: App, s: u64, blocked: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.spans[s].names.len() {
+        if a.spans[s].names[i].blocked == blocked && a.shown_count(a.spans[s].names[i]) > 0 && !a.hidden_name(a.spans[s].names[i].name) { out.push(i) }
+    }
+    out.sort_by_key { i => std.u64.MAX - a.shown_count(a.spans[s].names[i]) }
+    out
+}
+
+priv fn none_yet() -> str { "<li class=\"dim none\">Nothing in this time</li>" }
+
+priv fn App.top_rows(a: App, blocked: bool) -> str {
+    let s = a.span_of(if blocked { "stops" } else { "sites" })
+    let order = a.ranked(s, blocked)
+    if order.len() == 0 { return none_yet() }
+    let out = ""
+    let most = a.shown_count(a.spans[s].names[order[0]])
+    let cls = if blocked { "stop" } else { "" }
+    for k in 0..std.num.min(order.len(), 8) {
+        let i = order[k]
+        let name = a.spans[s].names[i].name.clone()
+        let cut_name = (a.spans[s].names[i].flags & 1) != 0
+        let shown = if cut_name { "…$name" } else { name.clone() }
+        let button = if cut_name || !ruleable(name) { "" } else { a.rule_button(name, blocked, "small quiet row-act") }
+        let about = if (a.spans[s].names[i].flags & 2) != 0 { "~" } else { "" }
+        out.push("<li class=\"bar-row\" data-key=\"${esc(name)}\"><svg class=\"bar $cls\" preserveAspectRatio=\"none\" viewBox=\"0 0 100 1\" aria-hidden=\"true\"><rect width=\"${f1(100.0 * ratio(a.shown_count(a.spans[s].names[i]), most))}\" height=\"1\"/></svg><span class=\"clip mono grow\">${esc(shown)}</span>$button<span class=\"num\">$about${n0(a.shown_count(a.spans[s].names[i]))}</span></li>")
+    }
+    out
+}
+
+priv fn App.top_devices(a: App) -> str {
+    let lanes: Vec<Lane> = []
+    for l in move a.who_lanes(a.span_of("clients")) {
+        let lane = move l
+        if !a.show_local() { lane.q -= lane.v[2] }
+        if lane.q > 0 { lanes.push(move lane) }
+    }
+    most_asked(mut lanes)
+    if lanes.len() == 0 { return none_yet() }
+    let out = ""
+    for i in 0..std.num.min(lanes.len(), 8) {
+        out.push("<li class=\"bar-row\" data-key=\"${lanes[i].ip}\"><svg class=\"bar\" preserveAspectRatio=\"none\" viewBox=\"0 0 100 1\" aria-hidden=\"true\"><rect width=\"${f1(100.0 * ratio(lanes[i].q, lanes[0].q))}\" height=\"1\"/></svg><a class=\"clip grow go\" href=\"#devices/${lanes[i].ip}\">${esc(lanes[i].name)}</a><span class=\"num\">${n0(lanes[i].q)}</span></li>")
+    }
+    out
+}
+
+pub fn App.view_overview(a: App) -> str {
+    let h = "<h1 class=\"sr\">Overview</h1>"
+    let ups_pick = a.span_pick("ups", "Upstreams")
+    if a.info is .Some(i) && i.log_seq + i.cache_len == 0 && a.since.q == 0 {
+        h.push(blank("No queries yet", "hemux is listening on ${esc(i.listen)}. Point your devices or your router at it and the first query shows up here.", ""))
+        h.push(panel("Upstreams", a.up_table(), ups_pick, ""))
+        return h
+    }
+    for i in 0..a.ups.len() {
+        if !a.ups[i].up {
+            h.push("<div class=\"notice\">${icon("warn")}<p><b>${esc(upstream_host(a.ups[i].url))} is down.</b> ${esc(a.ups[i].note)}</p></div>")
+            break
+        }
+    }
+    h.push("<section class=\"tank\" aria-label=\"Live queries\"><div class=\"rate\"><span class=\"big\">${odo(f1(a.shown_rate()), "rate")}</span><span class=\"grow\">queries per second</span><div class=\"tools\">${a.pause_ctl()}</div></div>${a.stream_svg()}</section>")
+    h.push(a.blocks())
+    let legend = if a.day_traffic { key(["c-pass|Sent to devices", "c-dim|Received"]) } else { key(if !a.show_local() { ["g-up|Upstream", "g-cache|Cached", "g-stop|Blocked"] } else { ["g-up|Upstream", "g-cache|Cached", "g-stop|Blocked", "g-local|Local"] }) }
+    let which = seg("day-mode", if a.day_traffic { "traffic" } else { "queries" }, ["queries|Queries", "traffic|Traffic"], "Chart shows")
+    let chart = panel("Queries over time", "${a.query_chart()}$legend${a.event_list()}", "<div class=\"tools\">$which${a.span_pick("chart", "Queries over time")}</div>", "")
+    let ups = panel("Upstreams", "${a.up_table()}<p class=\"more\"><a class=\"btn\" href=\"#upstreams\">Set up upstreams</a></p>", ups_pick, "")
+    h.push("<div class=\"split\">$chart$ups</div>")
+    let sites = panel("Top sites", "<ol class=\"bars\" data-flip>${a.top_rows(false)}</ol>", a.span_pick("sites", "Top sites"), "")
+    let stops = panel("Top blocked", "<ol class=\"bars\" data-flip>${a.top_rows(true)}</ol>", a.span_pick("stops", "Top blocked"), "")
+    if a.has_clients() {
+        let top = panel("Top devices", "<ol class=\"bars\" data-flip>${a.top_devices()}</ol>", a.span_pick("clients", "Top devices"), "")
+        h.push("<div class=\"thirds\">$sites$stops$top</div>")
+    } else {
+        h.push("<div class=\"twos\">$sites$stops</div>")
+    }
+    h
+}

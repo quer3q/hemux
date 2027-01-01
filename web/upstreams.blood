@@ -1,0 +1,243 @@
+namespace web
+
+// The Upstreams page: the servers, how fast they answer and how hemux asks them.
+
+/// The name hemux gives an upstream in `ups`: the URL up to its path, at most 40 bytes (`link_name`).
+priv fn link_name(url: str) -> str {
+    let host = (try url.find("://")).ok().unwrap_or(0)
+    let whole = (try url.find("#")).ok().unwrap_or(url.len())
+    let end = std.num.min((try url.find_from("/", std.num.min(host + 3, url.len()))).ok().unwrap_or(url.len()), whole)
+    url[..url.floor_char_boundary(std.num.min(end, 40))].clone()
+}
+
+/// Where `url` is in `ups`, which lists `address`, then `fallback`; `at` is its place by the config.
+/// The place alone is not trusted: `ups` can be older than the config.
+pub fn App.up_index(a: App, url: str, at: u64) -> Option<u64> {
+    let name = link_name(url)
+    if at < a.ups.len() && a.ups[at].url == name { return .Some(at) }
+    for i in 0..a.ups.len() {
+        if a.ups[i].url == name { return .Some(i) }
+    }
+    .None
+}
+
+/// At most this many lines are told apart: 4 colors, solid and dashed.
+priv const RT_LINES: u64 = 8
+
+priv fn App.rt_chart(a: App) -> str {
+    let s = a.span_of("rt")
+    let now = a.spans[s].rt_at
+    if now == 0 { return "<p class=\"dim\">Nothing yet.</p>" }
+    let slots = span_slots(s)
+    let p50 = a.rtq == "p50"
+    let asked: Vec<u64> = Vec.filled(a.ups.len(), 0u64)
+    for r in 0..a.spans[s].rt.len() {
+        if a.spans[s].rt[r].upstream < a.ups.len() { asked[a.spans[s].rt[r].upstream] += a.spans[s].rt[r].answered }
+    }
+    // The most asked are drawn, in the order of `ups` so that a line keeps its color.
+    let drawn: Vec<u64> = []
+    let more: u64 = 0
+    for u in 0..asked.len() {
+        if asked[u] == 0 { continue }
+        let above: u64 = 0
+        for v in 0..asked.len() {
+            if asked[v] > asked[u] || (asked[v] == asked[u] && v < u) { above += 1 }
+        }
+        if above < RT_LINES { drawn.push(u) } else { more += 1 }
+    }
+    if drawn.len() == 0 {
+        return blank("No upstream was asked in this time", if a.narrow() { "Pick a longer time span." } else { "The cache answered everything, or nobody asked. Pick a longer time span." }, "")
+    }
+    let lines: Vec<Vec<f64>> = []
+    let tips: Vec<str> = Vec.filled(slots, "")
+    let max = 10.0
+    for k in 0..drawn.len() {
+        let u = drawn[k]
+        let v: Vec<f64> = Vec.filled(slots, 0.0)
+        for r in 0..a.spans[s].rt.len() {
+            if a.spans[s].rt[r].upstream != u { continue }
+            let slot = a.spans[s].rt[r].slot
+            let low = a.spans[s].rt[r].p50_us
+            let high = a.spans[s].rt[r].p99_us
+            let us = if p50 { low } else { high }
+            v[slot] = us.to_f64() / 1000.0
+            max = std.f64.max(max, v[slot])
+            if tips[slot] != "" { tips[slot].push("\n") }
+            tips[slot].push("${a.ups[u].url}: p50 ${quantile(low)}, p99 ${quantile(high)}")
+        }
+        lines.push(move v)
+    }
+    for i in 0..slots {
+        if tips[i] == "" { tips[i] = "no answers" }
+    }
+    let x = a.axes(s, now, max * 1.1, "ms", 260)
+    let body = ""
+    let legend = "<ul class=\"key\">"
+    for k in 0..drawn.len() {
+        let v: Vec<f64> = []
+        for i in 0..slots { v.push(lines[k][i]) }
+        body.push(line(x, "ln$k", v))
+        legend.push("<li><svg viewBox=\"0 0 18 10\" aria-hidden=\"true\"><path class=\"line ln$k\" d=\"M1 5H17\"/></svg><span class=\"mono\">${esc(a.ups[drawn[k]].url)}</span></li>")
+    }
+    if more > 0 { legend.push("<li class=\"dim\">$more asked less are not drawn</li>") }
+    legend.push("</ul>")
+    let what = if p50 { "Response time, half of the answers are faster" } else { "Response time, 99 of 100 answers are faster" }
+    "${a.chart(x, body, tips, what)}$legend"
+}
+
+priv fn App.up_row(a: App, url: str, main: bool, i: u64, at: u64, asked: bool) -> str {
+    let id = "${if main { "main" } else { "fall" }}|$i"
+    if a.up_edit == id {
+        let bad = if a.err_field == "up-edit" { "aria-invalid=\"true\"" } else { "" }
+        return "<li class=\"editing\" data-key=\"edit-$id\"><form class=\"adder\" data-add=\"up-edit\"><input class=\"mono\" name=\"v\" value=\"${esc(url)}\" aria-label=\"Upstream address\" autocomplete=\"off\" spellcheck=\"false\" $bad><button class=\"primary\">Save</button>${btn("Cancel", "up-cancel", "", "quiet", "", "")}</form>${a.error_at("up-edit")}</li>"
+    }
+    let state = "<span class=\"state\">Not asked</span>"
+    let small = protocol_name(url)
+    let figures = ""
+    if asked && a.up_index(url, at) is .Some(u) {
+        let up = a.ups[u].up
+        state = "<span class=\"state ${if up { "ok" } else { "bad" }}\">${icon(if up { "check" } else { "warn" })}${if !up { "Down" } else if main { "Up" } else { "Ready" }}</span>"
+        if !up && a.ups[u].note != "" { small = esc(a.ups[u].note) }
+        let s = a.span_of("uplist")
+        let answers: u64 = 0
+        let p50: u64 = 0
+        let p99: u64 = 0
+        if u < a.spans[s].sum.len() {
+            answers = a.spans[s].sum[u].answers
+            p50 = a.spans[s].sum[u].p50_us
+            p99 = a.spans[s].sum[u].p99_us
+            if a.spans[s].sum[u].failed > 0 { small.push(", ${n0(a.spans[s].sum[u].failed)} failed") }
+        }
+        // A fallback shows its figures once it was asked.
+        if main || answers > 0 || p99 > 0 { figures = "<dl class=\"quant num\"><div><dt>Answers</dt><dd>${n0(answers)}</dd></div><div><dt>p50</dt><dd>${quantile(p50)}</dd></div><div><dt>p99</dt><dd>${quantile(p99)}</dd></div></dl>" }
+    }
+    "<li data-key=\"$id\">$state<span class=\"grow\"><b class=\"mono src\">${esc(url)}</b><small>$small</small></span>$figures${btn("", "up-menu", id, "small quiet square", "more", "aria-haspopup=\"menu\" aria-label=\"More for ${esc(url)}\"")}</li>"
+}
+
+pub fn App.view_upstreams(a: App) -> str {
+    let h = "<h1 class=\"sr\">Upstreams</h1>"
+    if !a.cfg.loaded { return h }
+    let own = a.cfg.get("upstream.mode") == "recursive"
+    // Always there, so the page under it is not built anew when it shows or goes.
+    h.push("<div class=\"notice\" ${if own { "" } else { "hidden" }}>${icon("warn")}<p><b>These servers are not asked now.</b> hemux asks the root servers itself. Switch to Forward below to use them.</p></div>")
+    let tools = "<div class=\"tools\">${seg("rtq", a.rtq, ["p50|p50", "p99|p99"], "Quantile")}${a.span_pick("rt", "Response time")}</div>"
+    h.push(panel("Response time", a.rt_chart(), tools, ""))
+    let main = a.cfg.list("upstream.address")
+    let fall = a.cfg.list("upstream.fallback")
+    let rows = "<ul class=\"lists servers\">"
+    for i in 0..main.len() { rows.push(a.up_row(main[i], true, i, i, !own)) }
+    rows.push("</ul>${a.adder("up-main", "h3://1.1.1.1/dns-query", "Address of a new server", "")}<p class=\"dim forms\">h3://, https://, quic:// and udp:// addresses, DNSCrypt stamps (sdns://) and odoh://.</p>")
+    h.push(panel("Servers", rows, a.span_pick("uplist", "Servers"), ""))
+    let second = "<p class=\"dim\">Asked only when no server above is up.</p><ul class=\"lists servers\">"
+    for i in 0..fall.len() { second.push(a.up_row(fall[i], false, i, main.len() + i, !own)) }
+    second.push("</ul>${a.adder("up-fall", "udp://192.168.1.1", "Address of a fallback server", "")}")
+    let how = row("How names are resolved", "Recursive asks the root servers itself and needs no upstream.", seg("mode", if own { "recursive" } else { "forward" }, ["forward|Forward", "recursive|Recursive"], "Mode"))
+    // A mode or a check hemux cannot put to use is refused with why.
+    how.push(a.error_at("upstream.mode"))
+    how.push(a.error_at("upstream.dnssec"))
+    how.push(a.switch_row("Check DNSSEC signatures", "Forged answers fail instead of getting through.", "upstream.dnssec"))
+    how.push(a.field_row("Give up after", "Milliseconds.", "upstream.timeout_ms", "Timeout", "text"))
+    if a.cfg.keys.contains("upstream.hedge_ms") {
+        how.push(a.field_row("Try the next server after", "Milliseconds without an answer; the next server is then asked too. 0 is never.", "upstream.hedge_ms", "Delay before the next server is asked", "text"))
+    }
+    h.push("<div class=\"side\">${panel("Fallback", second, "", "")}${panel("How hemux asks", how, "", "")}</div>")
+    h
+}
+
+/// The server `id` (`main|<i>` or `fall|<i>`) names, if the config still has one there.
+priv fn App.up_at(a: App, id: str) -> Option<(bool, u64)> {
+    let p = id.split("|")
+    if p.len() != 2 { return .None }
+    let main = p[0] == "main"
+    let i = std.num.parse_u64(p[1]) catch { _ => return .None }
+    if i >= a.cfg.list(if main { "upstream.address" } else { "upstream.fallback" }).len() { return .None }
+    .Some((main, i))
+}
+
+/// The last main server stays while hemux forwards.
+priv fn App.last_main(a: App, main: bool) -> bool {
+    main && a.cfg.list("upstream.address").len() < 2 && a.cfg.get("upstream.mode") != "recursive"
+}
+
+/// The popup of "up-menu"; `up_sel` is `main|<i>` or `fall|<i>`.
+pub fn App.up_menu(a: App) -> str {
+    let .Some((main, _)) = a.up_at(a.up_sel) else { return "" }
+    let item = "role=\"menuitem\""
+    let m = "<div class=\"menu\" role=\"menu\">${btn("Change the address", "up-edit", a.up_sel, "quiet", "", item)}"
+    if !a.last_main(main) {
+        m.push(btn(if main { "Use only as fallback" } else { "Use as a main server" }, "up-move", a.up_sel, "quiet", "", item))
+        m.push(btn("Remove", "up-drop", a.up_sel, "quiet", "trash", item))
+    }
+    m.push("</div>")
+    m
+}
+
+priv fn without(v: Vec<str>, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in 0..v.len() {
+        if k != i { out.push(v[k].clone()) }
+    }
+    out
+}
+
+/// Both lists written again, and the lines that put them back.
+priv fn App.up_write(mut a: App, main: Vec<str>, fall: Vec<str>, toast: str) {
+    let undo = "${list_edit("upstream.address", a.cfg.list("upstream.address"))}${list_edit("upstream.fallback", a.cfg.list("upstream.fallback"))}"
+    a.edit("${list_edit("upstream.address", main)}${list_edit("upstream.fallback", fall)}", toast, undo)
+}
+
+/// Removes the server `id` names, or with `over` moves it to the other list.
+priv fn App.up_take(mut a: App, id: str, over: bool) {
+    if a.waiting() || a.edit_busy { return }
+    let .Some((main, i)) = a.up_at(id) else { return }
+    if a.last_main(main) { return a.toast("hemux needs one server to forward to", "") }
+    let first = a.cfg.list("upstream.address")
+    let second = a.cfg.list("upstream.fallback")
+    let url = if main { first[i].clone() } else { second[i].clone() }
+    if main { first = without(first, i) } else { second = without(second, i) }
+    let host = upstream_host(url)
+    let toast = "$host is not used any more"
+    if over {
+        toast = if main { "$host is now a fallback" } else { "$host is now a main server" }
+        if main { second.push(url) } else { first.push(url) }
+    }
+    a.up_edit = ""
+    a.field = ""
+    a.up_write(first, second, toast)
+}
+
+/// Use only as fallback, or as a main server.
+pub fn App.up_move(mut a: App, id: str) { a.up_take(id, true) }
+
+pub fn App.up_drop(mut a: App, id: str) { a.up_take(id, false) }
+
+/// The forms `up-main`, `up-fall` (a new address) and `up-edit` (that of `up_edit`). hemux checks the
+/// address and asks a new server a test query; its refusal is shown at the form.
+pub fn App.submit_up(mut a: App, form: str, url: str) {
+    if url == "" { return a.cmd("focus", "[data-add=\"$form\"] input", "") }
+    if a.waiting() || a.edit_busy || !a.cfg.loaded { return }
+    a.err_field = ""
+    let first = a.cfg.list("upstream.address")
+    let second = a.cfg.list("upstream.fallback")
+    let main = form == "up-main"
+    let at: Option<u64> = .None
+    if form == "up-edit" {
+        let .Some((m, i)) = a.up_at(a.up_edit) else { return }
+        main = m
+        at = .Some(i)
+        if (if m { first[i].clone() } else { second[i].clone() }) == url {
+            a.up_edit = ""
+            return
+        }
+    }
+    if first.contains(url.clone()) || second.contains(url.clone()) { return a.complain(form, "This server is already here") }
+    if at is .Some(i) {
+        if main { first[i] = url.clone() } else { second[i] = url.clone() }
+    } else {
+        if main { first.push(url.clone()) } else { second.push(url.clone()) }
+        a.done_clear = form.clone()
+    }
+    a.field = form.clone()
+    let host = upstream_host(url)
+    a.up_write(first, second, if at.is_none() { "$host answered a test query and is in use" } else { "$host is in use" })
+}

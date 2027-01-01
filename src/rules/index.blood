@@ -1,0 +1,435 @@
+namespace hemux
+
+// The index file: magic, exception count, pattern bytes, 256 part sizes, then block hashes in
+// order, exception hashes and pattern records. All numbers are little-endian u64.
+priv const MAGIC: u64 = 0x3130_7864_6978_6d68
+priv const HEADER: u64 = 24 + 256 * 8
+priv const MAX_RULES: u64 = 1_000_000
+priv const MAX_PART: u64 = 8192
+priv const MAX_PATTERN_BYTES: u64 = 255 * MAX_PATTERNS
+const MAX_LIST_FILE: u64 = 67_108_864
+
+priv const READ: u64 = 8192
+priv const RUN: u64 = 32_768
+/// Sorted apart and merged while the run is written, so no step sorts more than this.
+priv const SLICE: u64 = 8192
+priv const WRITE: u64 = 2048
+priv const BLOCK: u64 = 4096
+// shortcut: 128 runs are 4 million rules before duplicates are removed, raise it if lists overlap that much.
+priv const MAX_RUNS: u64 = 128
+
+/// What one list gave.
+@derive(Copy)
+pub struct ListResult {
+    pub rules: u64,
+    pub ignored: u64,
+}
+
+/// More than half of the list was ignored: worth a warning.
+pub fn ListResult.mostly_ignored(r: ListResult) -> bool { r.ignored > r.rules }
+
+pub enum BuildStep {
+    Working,
+    Done,
+    Failed { why: str },
+}
+
+priv struct IndexError {
+    why: str,
+}
+
+/// A sorted run inside the runs file, read through its own buffer.
+priv struct Run {
+    next: u64,
+    end: u64,
+    buf: std.bytes.Bytes,
+    used: u64,
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Hash, Sort, Spill, Merge, Seal, SwapExceptions, SwapParts, SwapPatterns, Done }
+
+/// Builds the index from list files and swaps it into a `Blocklist`, a small step at a time.
+pub linear struct IndexBuild {
+    files: Vec<str>,
+    dir: str,
+    phase: Phase,
+    /// The list being read, the offset in it, and whether the rest of a too long line is skipped.
+    file: u64,
+    at: u64,
+    skipping: bool,
+    /// Size, time and inode of that file when its first piece was read.
+    seen: (u64, i64, u64),
+    chunk: std.bytes.Bytes,
+    out: std.bytes.Bytes,
+    found: Rules,
+    before: ListResult,
+    pub results: Vec<ListResult>,
+    /// Sorted slices so far, and the merge position in each.
+    sorted: u64,
+    heads: [u64; 4],
+    runs: Vec<Run>,
+    written: u64,
+    last: Option<u64>,
+    counts: Vec<u64>,
+    total: u64,
+    part: u64,
+    offset: u64,
+}
+
+/// `files` are read in order; one that cannot be read fails the build.
+pub fn IndexBuild.start(move files: Vec<str>, data_dir: str) -> IndexBuild {
+    let counts: Vec<u64> = []
+    for _ in 0..256u64 { counts.push(0) }
+    IndexBuild {
+        files,
+        dir: data_dir.clone(),
+        phase: .Hash,
+        file: 0,
+        at: 0,
+        skipping: false,
+        seen: (0, 0, 0),
+        chunk: std.bytes.Bytes.with_capacity(READ),
+        out: std.bytes.Bytes.with_capacity(WRITE * 8),
+        found: Rules { hashes: Vec.with_capacity(RUN + READ / 2) },
+        before: ListResult { rules: 0, ignored: 0 },
+        results: [],
+        sorted: 0,
+        heads: [0u64; 4],
+        runs: [],
+        written: 0,
+        last: .None,
+        counts,
+        total: 0,
+        part: 0,
+        offset: HEADER,
+    }
+}
+
+/// The part being swapped into memory, counted from 1; `.None` before that.
+pub fn IndexBuild.swapping(b: IndexBuild) -> Option<u64> {
+    if b.phase == .SwapParts { .Some(b.part + 1) } else { .None }
+}
+
+/// Patterns and exceptions that did not fit; for the log.
+pub fn IndexBuild.dropped(b: IndexBuild) -> u64 { b.found.dropped }
+
+/// Ends the build and removes its temporary files.
+pub fn IndexBuild.close(move b: IndexBuild) needs { std.sys.Fs } {
+    let IndexBuild { dir, .. } = move b
+    let _ = try std.sys.Fs.remove("$dir/runs.tmp")
+    let _ = try std.sys.Fs.remove("$dir/index.tmp")
+}
+
+pub fn index_path(data_dir: str) -> str { "$data_dir/index" }
+
+/// Does one step, under about 2 ms. `list` changes only in the last steps, one part at a time.
+/// After `Failed` the parts not swapped keep the old rules; close the build and try later.
+pub fn IndexBuild.step(mut b: IndexBuild, mut list: ListCell) -> BuildStep needs { std.sys.Fs } {
+    let failed: Option<str> = try {
+        b.advance(mut list)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("cannot build the list index: ${kind.message()}"),
+        IndexError { why } => .Some(why),
+    }
+    match failed {
+        .Some(why) => .Failed { why },
+        .None => if b.phase == .Done { .Done } else { .Working },
+    }
+}
+
+priv fn IndexBuild.advance(mut b: IndexBuild, mut list: ListCell) needs { std.sys.Fs } fails { std.sys.IoError, IndexError } {
+    match b.phase {
+        .Hash => b.hash_step()?
+        .Sort => b.sort_step()
+        .Spill => b.spill_step()?
+        .Merge => b.merge_step()?
+        .Seal => b.seal_step()?
+        .SwapExceptions => {
+            let exceptions = std.mem.take(mut b.found.exceptions)
+            list.edit { l => std.mem.swap(mut l.exceptions, mut exceptions) }
+            b.phase = .SwapParts
+        }
+        .SwapParts => {
+            let count = b.counts[b.part]
+            read_range(index_path(b.dir), b.offset, count * 8, mut b.chunk)?
+            let part = pack_part(b.chunk.view_of())
+            let at = b.part
+            list.edit { l => std.mem.swap(mut l.parts[at], mut part) }
+            b.offset += count * 8
+            b.part += 1
+            if b.part == 256 { b.phase = .SwapPatterns }
+        }
+        .SwapPatterns => {
+            let patterns = std.mem.take(mut b.found.patterns)
+            let count = b.found.pattern_count
+            list.edit { l =>
+                std.mem.swap(mut l.patterns, mut patterns)
+                l.pattern_count = count
+            }
+            b.phase = .Done
+        }
+        .Done => {}
+    }
+}
+
+/// Reads and hashes one piece of the current list, until a run is full.
+priv fn IndexBuild.hash_step(mut b: IndexBuild) needs { std.sys.Fs } fails { std.sys.IoError, IndexError } {
+    if b.file == b.files.len() {
+        b.phase = if b.found.hashes.is_empty() { .Merge } else { .Sort }
+        return
+    }
+    let path: str = b.files[b.file].clone()
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is std.sys.FileKind.File) || stat.len > MAX_LIST_FILE {
+        fail IndexError { why: "$path must be a regular file of at most 64 MB" }
+    }
+    if b.at == 0 { b.seen = (stat.len, stat.modified.ns, stat.inode) }
+    let end = take_piece(fd, mut b.at, mut b.skipping, mut b.chunk, RUN, mut b.found)?
+    // Each piece opens the path anew: a replaced file would give a mix of old and new text.
+    let after = std.sys.Fs.stat_fd(fd)?
+    if (after.len, after.modified.ns, after.inode) != b.seen {
+        fail IndexError { why: "$path changed while it was read" }
+    }
+    if end {
+        let now = ListResult { rules: b.found.rules, ignored: b.found.ignored }
+        b.results.push(ListResult { rules: now.rules - b.before.rules, ignored: now.ignored - b.before.ignored })
+        b.before = now
+        b.file += 1
+        b.at = 0
+        b.skipping = false
+    }
+    if b.found.hashes.len() >= RUN { b.phase = .Sort }
+}
+
+/// Parses the lines of the next 8 KB of `fd` until `found` holds `full` hashes, and moves `at`
+/// on. True at the end of the file.
+fn take_piece(fd: std.os.Fd, mut at: u64, mut skipping: bool, mut chunk: std.bytes.Bytes, full: u64, mut found: Rules) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    chunk.clear()
+    while chunk.len() < READ {
+        if std.sys.Fs.read_at(fd, at + chunk.len(), READ - chunk.len(), mut chunk)? == 0 { break }
+    }
+    let end = chunk.len() < READ
+    let from: u64 = 0
+    if skipping {
+        while from < chunk.len() && chunk.byte(from) != '\n' { from += 1 }
+        if from < chunk.len() {
+            from += 1
+            skipping = false
+        }
+    }
+    let used = from + take_lines(chunk.view_of()[from..], end, full, mut found)
+    if used == 0 && !end {
+        // A line longer than a piece is not a rule.
+        found.ignored += 1
+        skipping = true
+        at += chunk.len()
+    } else {
+        at += used
+    }
+    end && used == chunk.len()
+}
+
+priv fn IndexBuild.sort_step(mut b: IndexBuild) {
+    let len = b.found.hashes.len()
+    let from = std.num.min(b.sorted * SLICE, len)
+    // The last slice takes what is over a full run.
+    let to = if b.sorted == 3 { len } else { std.num.min(from + SLICE, len) }
+    std.slice.sort_unstable(mut b.found.hashes.slice_mut(from, to))
+    b.heads[b.sorted] = from
+    b.sorted += 1
+    if b.sorted == 4 || to == len {
+        let start = b.written
+        b.runs.push(Run { next: start, end: start, buf: std.bytes.Bytes.new(), used: 0 })
+        b.last = .None
+        b.phase = .Spill
+    }
+}
+
+/// Merges the sorted slices into the next piece of a run.
+priv fn IndexBuild.spill_step(mut b: IndexBuild) needs { std.sys.Fs } fails { std.sys.IoError, IndexError } {
+    if b.runs.len() > MAX_RUNS { fail IndexError { why: "too many rules in the lists" } }
+    let len = b.found.hashes.len()
+    b.out.clear()
+    let left = true
+    while left && b.out.len() < WRITE * 8 {
+        let best: Option<u64> = .None
+        let low: u64 = 0
+        for s in 0..b.sorted {
+            let end = if s == 3 { len } else { std.num.min((s + 1) * SLICE, len) }
+            if b.heads[s] < end && (best is .None || b.found.hashes[b.heads[s]] < low) {
+                low = b.found.hashes[b.heads[s]]
+                best = .Some(s)
+            }
+        }
+        if best is .Some(s) {
+            b.heads[s] += 1
+            if !(b.last is .Some(prev) && prev == low) { b.out.push_u64_le(low) }
+            b.last = .Some(low)
+        } else {
+            left = false
+        }
+    }
+    write_piece("${b.dir}/runs.tmp", b.written, b.out.view_of())?
+    b.written += b.out.len()
+    b.runs[b.runs.len() - 1].end = b.written
+    if !left {
+        b.found.hashes.clear()
+        b.sorted = 0
+        b.phase = .Hash
+    }
+}
+
+/// Merges the runs into the block section of the new index, without duplicates.
+priv fn IndexBuild.merge_step(mut b: IndexBuild) needs { std.sys.Fs } fails { std.sys.IoError, IndexError } {
+    let index = "${b.dir}/index.tmp"
+    let runs = "${b.dir}/runs.tmp"
+    if b.offset == HEADER {
+        // The first step: room for the header. The hash buffer is not needed any more.
+        b.found.hashes = []
+        b.last = .None
+        // What a crash left behind would otherwise stay at the end.
+        let _ = try std.sys.Fs.remove(index)
+        b.out.clear()
+        for _ in 0..HEADER / 8 { b.out.push_u64_le(0) }
+        write_piece(index, 0, b.out.view_of())?
+    }
+    b.out.clear()
+    let left = true
+    for _ in 0..WRITE {
+        let best: Option<u64> = .None
+        let low: u64 = 0
+        for r in 0..b.runs.len() {
+            if b.runs[r].used == b.runs[r].buf.len() {
+                if b.runs[r].next == b.runs[r].end { continue }
+                let want = std.num.min(BLOCK, b.runs[r].end - b.runs[r].next)
+                read_range(runs, b.runs[r].next, want, mut b.runs[r].buf)?
+                b.runs[r].next += want
+                b.runs[r].used = 0
+            }
+            let head = std.bytes.load_u64_le(b.runs[r].buf.view_of(), b.runs[r].used)
+            if best is .None || head < low {
+                low = head
+                best = .Some(r)
+            }
+        }
+        let .Some(r) = best else {
+            left = false
+            break
+        }
+        b.runs[r].used += 8
+        if b.last is .Some(prev) && prev == low { continue }
+        b.last = .Some(low)
+        let p = low >> 56
+        b.counts[p] += 1
+        b.total += 1
+        if b.total > MAX_RULES { fail IndexError { why: "more than $MAX_RULES rules in the lists, remove a list" } }
+        if b.counts[p] > MAX_PART { fail IndexError { why: "the lists do not fit the index, remove a list" } }
+        b.out.push_u64_le(low)
+    }
+    write_piece(index, b.offset, b.out.view_of())?
+    b.offset += b.out.len()
+    if !left {
+        b.runs = []
+        b.phase = .Seal
+    }
+}
+
+/// Writes the two small sections and the header, then renames the file into place.
+priv fn IndexBuild.seal_step(mut b: IndexBuild) needs { std.sys.Fs } fails { std.sys.IoError, IndexError } {
+    let index = "${b.dir}/index.tmp"
+    b.found.exceptions.sort_unstable()
+    b.found.exceptions.dedup()
+    b.out.clear()
+    for h in b.found.exceptions { b.out.push_u64_le(h) }
+    b.out.push_bytes(b.found.patterns.view_of())
+    write_piece(index, b.offset, b.out.view_of())?
+    b.out.clear()
+    b.out.push_u64_le(MAGIC)
+    b.out.push_u64_le(b.found.exceptions.len())
+    b.out.push_u64_le(b.found.patterns.len())
+    for c in b.counts { b.out.push_u64_le(c) }
+    write_piece(index, 0, b.out.view_of())?
+    std.sys.Fs.rename(index, index_path(b.dir))?
+    let _ = try std.sys.Fs.remove("${b.dir}/runs.tmp")
+    b.offset = HEADER
+    b.phase = .SwapExceptions
+}
+
+/// Writes `bytes` at offset `at`; offset 0 of a new file creates it.
+priv fn write_piece(path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.sys.Fs.exists(path)?
+    // The header is written last over the zeros that made room for it.
+    let fd = std.sys.Fs.open(path, if found { .ReadWrite } else { .ReadWriteCreateTrunc })?
+    defer std.sys.Fs.close_quiet(fd)
+    let done: u64 = 0
+    while done < bytes.len {
+        done += std.sys.Fs.write_at(fd, at + done, bytes[done..])?
+    }
+}
+
+/// Fills `into` with exactly `len` bytes from `at`.
+priv fn read_range(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, IndexError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(fd)
+    read_exact(fd, at, len, mut into)?
+}
+
+priv fn read_exact(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, IndexError } {
+    into.clear()
+    while into.len() < len {
+        if std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into)? == 0 { fail IndexError { why: "the list index is cut short" } }
+    }
+}
+
+priv fn decode(bytes: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(bytes.len / 8)
+    for i in 0..bytes.len / 8 { out.push(std.bytes.load_u64_le(bytes, i * 8)) }
+    out
+}
+
+/// The list of an index file written before; None when there is none or its header does not add up.
+pub fn load_index(path: str) -> Option<Blocklist> needs { std.sys.Fs } {
+    let got: Option<Blocklist> = try { read_index(path)? } catch {
+        std.sys.IoError { .. } => .None,
+        IndexError { .. } => .None,
+    }
+    got
+}
+
+priv fn read_index(path: str) -> Option<Blocklist> needs { std.sys.Fs } fails { std.sys.IoError, IndexError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(fd)
+    let size = std.sys.Fs.size(fd)?
+    let buf = std.bytes.Bytes.new()
+    read_exact(fd, 0, HEADER, mut buf)?
+    let head = decode(buf.view_of())
+    if head[0] != MAGIC || head[1] > MAX_EXCEPTIONS || head[2] > MAX_PATTERN_BYTES { return .None }
+    let total: u64 = 0
+    for p in 0..256u64 {
+        if head[3 + p] > MAX_PART { return .None }
+        total += head[3 + p]
+    }
+    if total > MAX_RULES || size != HEADER + (total + head[1]) * 8 + head[2] { return .None }
+    let list = Blocklist.empty()
+    let at = HEADER
+    for p in 0..256u64 {
+        read_exact(fd, at, head[3 + p] * 8, mut buf)?
+        list.parts[p] = pack_part(buf.view_of())
+        at += head[3 + p] * 8
+    }
+    read_exact(fd, at, head[1] * 8, mut buf)?
+    list.exceptions = decode(buf.view_of())
+    at += head[1] * 8
+    read_exact(fd, at, head[2], mut list.patterns)?
+    let i: u64 = 0
+    while i + 2 <= head[2] {
+        i += 2 + list.patterns.byte(i + 1).to_u64()
+        list.pattern_count += 1
+    }
+    if i != head[2] || list.pattern_count > MAX_PATTERNS { return .None }
+    .Some(move list)
+}

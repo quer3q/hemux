@@ -1,0 +1,22 @@
+namespace hemux
+
+priv fn unhex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) catch { _ => [] } }
+
+test "a box opens with its key and nonce only, and a response must repeat the query's nonce" {
+    let key = arr32(unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+    let query = std.bytes.Bytes.zeroed(40)
+    query.push_bytes(b"client-nonce")
+    let resp = std.bytes.Bytes.new()
+    resp.push_bytes(b"r6fnvWj8client-nonceserver-nonce")
+    let plain = std.bytes.Bytes.zeroed(12)
+    plain.push_bytes(b"answer\x80\x00\x00")
+    assert box_seal(key, b"client-nonceserver-nonce", plain, mut resp)
+    let .Some(got) = dnscrypt_open(key, query, resp) else { fail std.Malformed { at: 0 } }
+    assert got.len() == 18 && got.view_of()[12..].eq(b"answer")
+    for i in 0..resp.len() {
+        resp.set(i, resp.byte(i) ^ 1)
+        assert dnscrypt_open(key, query, resp) is .None
+        resp.set(i, resp.byte(i) ^ 1)
+    }
+    assert dnscrypt_open(key, query, resp.view_of()[..40]) is .None
+}

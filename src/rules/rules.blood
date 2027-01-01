@@ -1,0 +1,187 @@
+namespace hemux
+
+/// What the config says about a question before the cache is asked.
+@derive(Copy, Eq)
+pub enum Verdict {
+    /// Goes on; `filter_aaaa` is whether an AAAA question gets an empty answer.
+    Pass { filter_aaaa: bool },
+    Block,
+    /// `Config.overrides[index]` has the addresses.
+    Override { index: u64 },
+    /// Answered here with this rcode and no records: a name that never goes upstream.
+    Local { rcode: u16 },
+    /// localhost: 127.0.0.1 and ::1.
+    Loopback,
+}
+
+priv const TYPE_DS: u16 = 43
+priv const NXDOMAIN: u16 = 3
+
+/// The decision for `name` (lowercase wire format) asked by `from`, in the order of DESIGN.md: overrides, special
+/// names, the device's allow and block, then `[lists]`. Does not allocate.
+pub fn rules_answer(cfg: Config, name: [u8], qtype: u16, list: Blocklist, from: Option<std.sys.IpAddr>) -> Verdict {
+    if override_for(cfg, name) is .Some(index) { return .Override { index } }
+    if special_name(name, qtype, cfg.mode == .Recursive) is .Some(v) { return v }
+    let filter_aaaa = cfg.filter_aaaa
+    // Every suffix is hashed once for all the lists.
+    let hashes = [0u64; 128]
+    let n: u64 = 0
+    if !cfg.devices.is_empty() && from is .Some(ip) && device_of(cfg, ip_bits(ip)) is .Some(d) {
+        let dev = cfg.devices.view_of()[d..d + 1]
+        if dev[0].filter_aaaa is .Some(own) { filter_aaaa = own }
+        // A pause, or blocking turned off, also lifts the device's own block.
+        if cfg.blocking {
+            n = suffix_hashes(name, mut hashes)
+            if has_any(dev[0].allow, hashes[..n]) { return .Pass { filter_aaaa } }
+            if has_any(dev[0].block, hashes[..n]) { return .Block }
+            if !dev[0].blocking { return .Pass { filter_aaaa } }
+        }
+    }
+    if cfg.blocking {
+        if n == 0 { n = suffix_hashes(name, mut hashes) }
+        // `blocks_hashed` applies the list's exceptions itself.
+        if !cfg.allow.blocks_hashed(name, hashes[..n]) && (cfg.block.blocks_hashed(name, hashes[..n]) || list.blocks_hashed(name, hashes[..n])) { return .Block }
+    }
+    .Pass { filter_aaaa }
+}
+
+/// The first `[[device]]`, in file order, whose `from` has the address `ip` (see `ip_bits`).
+pub fn device_of(cfg: Config, ip: (u64, u64)) -> Option<u64> {
+    let (hi, lo) = ip
+    for i in 0..cfg.devices.len() {
+        for net in cfg.devices[i].nets {
+            if (hi & net.2) == net.0 && (lo & net.3) == net.1 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn has_any(sorted: Vec<u64>, hashes: [u64]) -> bool {
+    if sorted.is_empty() { return false }
+    for h in hashes {
+        if (try sorted.binary_search(h)).is_ok() { return true }
+    }
+    false
+}
+
+/// Whether a cached answer may be asked again with no client waiting. A name can be blocked for one
+/// client and allowed for another, so it follows the general rules or a device that lets the name
+/// through (`allow`, `blocking = false`, its own `filter_aaaa`), never a single device's `block`.
+pub fn prefetch_allowed(cfg: Config, name: [u8], qtype: u16, list: Blocklist) -> bool {
+    let general = rules_answer(cfg, name, qtype, list, .None)
+    let aaaa = qtype == TYPE_AAAA
+    if general is .Pass { filter_aaaa } && !(aaaa && filter_aaaa) { return true }
+    if !(general is .Pass { .. } || general is .Block) { return false }
+    let hashes = [0u64; 128]
+    let n = suffix_hashes(name, mut hashes)
+    for d in cfg.devices {
+        // The device's own order: allow, block, then its `blocking`; a pause lifts its block.
+        let passes = !cfg.blocking || has_any(d.allow, hashes[..n]) || (!has_any(d.block, hashes[..n]) && (general is .Pass { .. } || !d.blocking))
+        if passes && !(aaaa && (d.filter_aaaa ?? cfg.filter_aaaa)) { return true }
+    }
+    false
+}
+
+/// The override of exactly this name, else the closest `*.parent`.
+// shortcut: a linear scan of the overrides per label, index them if someone has thousands.
+priv fn override_for(cfg: Config, name: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at < name.len && name[at] != 0 {
+        let tail = name[at..]
+        for i in 0..cfg.overrides.len() {
+            if cfg.overrides[i].wildcard == (at > 0) && cfg.overrides[i].name.len() == tail.len
+                && cfg.overrides[i].name.view_of().eq(tail) {
+                return .Some(i)
+            }
+        }
+        at += 1 + name[at].to_u64()
+    }
+    .None
+}
+
+priv fn label_is(name: [u8], at: u64, want: [u8]) -> bool {
+    let len = name[at].to_u64()
+    len == want.len && at + 1 + len <= name.len && name[at + 1..at + 1 + len].eq(want)
+}
+
+/// The label as a number up to 255, or 256 when it is none.
+priv fn octet(name: [u8], at: u64) -> u64 {
+    let len = name[at].to_u64()
+    if len == 0 || len > 3 || at + 1 + len > name.len { return 256 }
+    let n: u64 = 0
+    for i in at + 1..at + 1 + len {
+        if name[i] < '0' || name[i] > '9' { return 256 }
+        n = n * 10 + (name[i] - '0').to_u64()
+    }
+    std.num.min(n, 256)
+}
+
+/// Names that are answered here and never go upstream.
+priv fn special_name(name: [u8], qtype: u16, recursive: bool) -> Option<Verdict> {
+    // Where each label starts.
+    let at = [0u64; 128]
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos < name.len && name[pos] != 0 && n < 128 {
+        at[n] = pos
+        n += 1
+        pos += 1 + name[pos].to_u64()
+    }
+    if n == 0 { return .None }
+    if label_is(name, at[n - 1], b"localhost") { return .Some(.Loopback) }
+    let nx: Option<Verdict> = .Some(.Local { rcode: NXDOMAIN })
+    if label_is(name, at[n - 1], b"local") { return nx }
+    if n < 2 || !label_is(name, at[n - 1], b"arpa") { return .None }
+    // RFC 9462: NODATA says there is no designated resolver.
+    if label_is(name, at[n - 2], b"resolver") { return .Some(.Local { rcode: 0 }) }
+    // The parent holds a zone's DS, so recursion must ask it upstream.
+    let skip: u64 = if recursive && qtype == TYPE_DS { 1 } else { 0 }
+    if recursive && label_is(name, at[n - 2], b"home") && n >= 2 + skip { return nx }
+    if n < 3 { return .None }
+    if label_is(name, at[n - 2], b"in-addr") {
+        for i in 0..n - 1 {
+            if label_is(name, at[i], b"_dns-sd") && label_is(name, at[i + 1], b"_udp") { return nx }
+        }
+        let first = octet(name, at[n - 3])
+        if first == 10 || first == 127 || first == 0 { return nx }
+        if n < 4 { return .None }
+        let second = octet(name, at[n - 4])
+        if (first == 192 && second == 168) || (first == 169 && second == 254) { return nx }
+        if first == 172 && second >= 16 && second <= 31 { return nx }
+        if recursive && first == 100 && second >= 64 && second <= 127 && n >= 4 + skip { return nx }
+        return .None
+    }
+    if !label_is(name, at[n - 2], b"ip6") { return .None }
+    // fc00::/7
+    if n >= 4 + skip && label_is(name, at[n - 3], b"f") && (label_is(name, at[n - 4], b"c") || label_is(name, at[n - 4], b"d")) { return nx }
+    // fe80::/10
+    if n >= 5 + skip && label_is(name, at[n - 3], b"f") && label_is(name, at[n - 4], b"e")
+        && (label_is(name, at[n - 5], b"8") || label_is(name, at[n - 5], b"9") || label_is(name, at[n - 5], b"a") || label_is(name, at[n - 5], b"b")) {
+        return nx
+    }
+    // ::1
+    if n == 34 && label_is(name, at[0], b"1") {
+        for i in 1..32u64 {
+            if !label_is(name, at[i], b"0") { return .None }
+        }
+        return nx
+    }
+    .None
+}
+
+/// Whether a query from `ip` is answered: loopback, private, link-local and carrier-grade NAT
+/// addresses are; queries from public addresses are dropped.
+pub fn client_allowed(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => private_v4(v4.bits()),
+        .V6(v6) => {
+            // ::ffff:a.b.c.d is how a dual-stack socket shows an IPv4 client.
+            if v6.hi == 0 && (v6.lo >> 32) == 0xFFFF { return private_v4((v6.lo & 0xFFFF_FFFF).to_u32()) }
+            (v6.hi == 0 && v6.lo == 1) || (v6.hi >> 57) == 0x7E || (v6.hi >> 54) == 0x3FA
+        }
+    }
+}
+
+priv fn private_v4(a: u32) -> bool {
+    (a >> 24) == 127 || (a >> 24) == 10 || (a >> 20) == 0xAC1 || (a >> 16) == 0xC0A8 || (a >> 16) == 0xA9FE || (a >> 22) == 0x191
+}

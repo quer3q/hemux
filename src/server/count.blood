@@ -1,0 +1,45 @@
+namespace hemux
+
+/// Unix time in ms, for the statistics.
+fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns > 0 { (ns / 1_000_000).to_u64() } else { 0 }
+}
+
+/// Something for the dashboard's event list. The system log gets it only with `HEMUX_VERBOSE=1`.
+fn Server.note(mut s: Server, kind: EventKind, text: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if s.verbose { log(text) }
+    s.event(kind, text)
+}
+
+fn Server.event(mut s: Server, kind: EventKind, text: str) needs { std.sys.Clock } {
+    if !s.feeds() { return }
+    feed_event(mut s.ui[0].batch, wall_ms(), kind, text)
+    s.fed()
+}
+
+/// A real error: always in the system log.
+fn Server.fault(mut s: Server, kind: EventKind, text: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if !s.verbose { log(text) }
+    s.note(kind, text)
+}
+
+/// Counts a question to upstream `li` that took since `asked_at`.
+fn Server.count_upstream(mut s: Server, li: u64, ok: bool, asked_at: u64, now: u64, bytes: u64) needs { std.sys.Clock } {
+    if !s.feeds() { return }
+    feed_upstream(mut s.ui[0].batch, wall_ms(), li, ok, now.saturating_sub(asked_at), bytes)
+    s.fed()
+}
+
+/// Counts a client question after its answer was sent; `asked_at` is when it came in, `size` its
+/// bytes. The time it took includes the send.
+fn Server.count(mut s: Server, q: Query, peer: Peer, outcome: Outcome, upstream: u64, asked_at: u64, size: u64, out: [u8]) needs { std.sys.Clock } {
+    if !s.feeds() || peer is .Lists || out.len() < 12 { return }
+    let took = std.sys.Clock.now().saturating_sub(asked_at)
+    let (hi, lo) = match s.client_ip(peer) {
+        .Some(ip) => ip_bits(ip),
+        .None => (0u64, 0u64),
+    }
+    feed_query(mut s.ui[0].batch, wall_ms(), q.name(), q.qtype, outcome, upstream, out[3] & 0x0F, took, size, out.len(), hi, lo)
+    s.fed()
+}

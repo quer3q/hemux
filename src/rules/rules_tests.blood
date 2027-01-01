@@ -1,0 +1,99 @@
+namespace hemux
+
+@budget(max_heap_allocs: 0)
+priv fn unallocated(cfg: Config, name: [u8], qtype: u16, list: Blocklist) -> Verdict { rules_answer(cfg, name, qtype, list, .None) }
+
+priv fn verdict(cfg: Config, name: str, qtype: u16) -> Verdict { unallocated(cfg, wire_of(name), qtype, Blocklist.empty()) }
+
+test "block, allow, overrides and special names" {
+    let (cfg, warnings) = loaded("[upstream]\naddress = \"h3://1.1.1.1/dns-query\"\n[lists]\nblock = [\"playstation.net\", \"good.listed.com\"]\nallow = [\"ok.playstation.net\"]\n[overrides]\n\"*.home\" = \"10.0.0.1\"\n\"a.home\" = [\"10.0.0.2\", \"fd00::2\"]\n\"nas.local\" = \"192.168.99.10\"\n")
+    assert warnings.is_empty()
+    for qtype in [1u16, 28u16] {
+        assert verdict(cfg, "playstation.net", qtype) == .Block
+        assert verdict(cfg, "a.b.playstation.net", qtype) == .Block
+        assert verdict(cfg, "notplaystation.net", qtype) == .Pass { filter_aaaa: false }
+    }
+    assert verdict(cfg, "x.ok.playstation.net", 1) == .Pass { filter_aaaa: false }
+    assert verdict(cfg, "home", 1) == .Pass { filter_aaaa: false }
+    assert verdict(cfg, "b.home", 1) == .Override { index: 0 }
+    assert verdict(cfg, "a.home", 28) == .Override { index: 1 }
+    // An override wins over a special name; `printer.local` below stays special.
+    assert verdict(cfg, "nas.local", 1) == .Override { index: 2 }
+
+    // `allow` wins over a listed parent; an exception unblocks a listed name but not one in `block`.
+    let listed = Rules {}
+    for line in ["playstation.net", "tracker.com", "@@||fine.tracker.com^", "@@||good.listed.com^"] { parse_rule(std.bytes.of_str(line), mut listed) }
+    let list = Blocklist.from_rules(move listed)
+    assert rules_answer(cfg, wire_of("ok.playstation.net"), 1, list, .None) == .Pass { filter_aaaa: false }
+    assert rules_answer(cfg, wire_of("tracker.com"), 1, list, .None) == .Block
+    assert rules_answer(cfg, wire_of("fine.tracker.com"), 1, list, .None) == .Pass { filter_aaaa: false }
+    assert rules_answer(cfg, wire_of("good.listed.com"), 1, list, .None) == .Block
+
+    assert verdict(cfg, "localhost", 1) == .Loopback
+    assert verdict(cfg, "a.localhost", 28) == .Loopback
+    for name in ["local", "printer.local", "1.0.0.10.in-addr.arpa", "1.1.168.192.in-addr.arpa", "5.0.20.172.in-addr.arpa", "1.0.254.169.in-addr.arpa",
+        "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa", "1.0.d.f.ip6.arpa", "1.8.e.f.ip6.arpa"] {
+        assert verdict(cfg, name, 12) == .Local { rcode: 3 }
+    }
+    assert verdict(cfg, "_dns.resolver.arpa", 64) == .Local { rcode: 0 }
+    for name in ["8.8.8.8.in-addr.arpa", "1.0.32.172.in-addr.arpa", "1.0.64.100.in-addr.arpa", "nas.home.arpa", "local.example.com"] {
+        assert verdict(cfg, name, 12) == .Pass { filter_aaaa: false }
+    }
+    cfg.mode = .Recursive
+    assert verdict(cfg, "nas.home.arpa", 1) == .Local { rcode: 3 }
+    assert verdict(cfg, "1.0.64.100.in-addr.arpa", 12) == .Local { rcode: 3 }
+    assert verdict(cfg, "home.arpa", 43) == .Pass { filter_aaaa: false }
+}
+
+test "only local clients are answered" {
+    for text in ["127.0.0.1", "10.1.2.3", "172.31.0.1", "192.168.99.5", "169.254.1.1", "100.64.0.1", "::1", "fd00::1", "fe80::1", "::ffff:192.168.0.1"] {
+        let ok = try std.sys.IpAddr.parse(text)
+        assert ok is .Ok(ip) && client_allowed(ip)
+    }
+    for text in ["8.8.8.8", "172.32.0.1", "100.128.0.1", "2001:db8::1", "::ffff:8.8.8.8", "fec0::1"] {
+        let ok = try std.sys.IpAddr.parse(text)
+        assert ok is .Ok(ip) && !client_allowed(ip)
+    }
+}
+
+priv fn verdict_from(cfg: Config, ip: str, name: str, qtype: u16, list: Blocklist) -> Verdict {
+    let parsed: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(ip)
+    unallocated_from(cfg, wire_of(name), qtype, list, parsed)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn unallocated_from(cfg: Config, name: [u8], qtype: u16, list: Blocklist, ip: Option<std.sys.IpAddr>) -> Verdict { rules_answer(cfg, name, qtype, list, ip) }
+
+test "a device gets its own rules and the others are unchanged" {
+    let (cfg, _) = loaded("[upstream]\naddress = \"h3://1.1.1.1/dns-query\"\n[lists]\nblock = [\"ads.example\"]\n[overrides]\n\"nas.home\" = \"10.0.0.9\"\n[[device]]\nname = \"kids\"\nfrom = [\"192.168.99.50\", \"fd00::/64\"]\nblock = [\"youtube.com\"]\nallow = [\"ok.listed.example\"]\nfilter_aaaa = true\n[[device]]\nname = \"tv\"\nfrom = \"192.168.99.0/24\"\nblocking = false\nblock = [\"tracker.tv\"]\n")
+    let listed = Rules {}
+    parse_rule(b"listed.example", mut listed)
+    let list = Blocklist.from_rules(move listed)
+    let pass: Verdict = .Pass { filter_aaaa: false }
+    // The listed device: its block, its allow over a blocklist, its filter_aaaa; also over IPv6 and IPv4-mapped.
+    for kid in ["192.168.99.50", "fd00::7", "::ffff:192.168.99.50"] {
+        assert verdict_from(cfg, kid, "m.youtube.com", 1, list) == .Block && verdict_from(cfg, kid, "ads.example", 1, list) == .Block
+        assert verdict_from(cfg, kid, "ok.listed.example", 1, list) == .Pass { filter_aaaa: true } && verdict_from(cfg, kid, "listed.example", 1, list) == .Block
+    }
+    // `blocking = false` skips [lists] but not its own block; the first match in file order decides.
+    assert verdict_from(cfg, "192.168.99.51", "ads.example", 1, list) == pass && verdict_from(cfg, "192.168.99.51", "listed.example", 1, list) == pass
+    assert verdict_from(cfg, "192.168.99.51", "tracker.tv", 1, list) == .Block && verdict_from(cfg, "192.168.99.51", "youtube.com", 1, list) == pass
+    // Another client, and no client, are unchanged.
+    assert verdict_from(cfg, "192.168.98.1", "youtube.com", 1, list) == pass && verdict_from(cfg, "192.168.98.1", "ads.example", 1, list) == .Block
+    assert verdict_from(cfg, "", "youtube.com", 1, list) == pass && verdict_from(cfg, "", "listed.example", 1, list) == .Block
+    // Overrides and special names come first for everyone.
+    assert verdict_from(cfg, "192.168.99.50", "nas.home", 1, list) == .Override { index: 0 } && verdict_from(cfg, "192.168.99.51", "x.local", 1, list) == .Local { rcode: 3 }
+    // A refresh without a client: the general rules or a device that lets the name through, never one device's block.
+    assert prefetch_allowed(cfg, wire_of("youtube.com"), 1, list) && prefetch_allowed(cfg, wire_of("ads.example"), 1, list)
+    assert prefetch_allowed(cfg, wire_of("ok.listed.example"), 1, list)
+    cfg.devices.clear()
+    assert !prefetch_allowed(cfg, wire_of("ads.example"), 1, list) && prefetch_allowed(cfg, wire_of("fine.example"), 28, list)
+    cfg.filter_aaaa = true
+    assert !prefetch_allowed(cfg, wire_of("fine.example"), 28, list)
+    // A device that skips the lists but blocks the name itself does not let it through.
+    let (own, _) = loaded("[upstream]\naddress = \"h3://1.1.1.1/dns-query\"\n[lists]\nblock = [\"ads.example\"]\n[[device]]\nname = \"tv\"\nfrom = \"192.168.99.51\"\nblocking = false\nblock = [\"ads.example\"]\n")
+    assert !prefetch_allowed(own, wire_of("ads.example"), 1, list) && prefetch_allowed(own, wire_of("listed.example"), 1, list)
+    // A pause lifts the device's block too.
+    let (paused, _) = loaded("[upstream]\naddress = \"h3://1.1.1.1/dns-query\"\n[blocking]\nenabled = false\n[[device]]\nname = \"kids\"\nfrom = \"192.168.99.50\"\nblock = [\"youtube.com\"]\n")
+    assert verdict_from(paused, "192.168.99.50", "youtube.com", 1, list) == pass
+}

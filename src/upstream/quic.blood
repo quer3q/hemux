@@ -1,0 +1,254 @@
+namespace hemux
+
+priv const KEEP_ALIVE_MS: u64 = 15_000
+/// A connection that returns no packet at all this long after a request is dead (an ACK takes one RTT).
+priv const SILENT_NS: u64 = 1_000_000_000
+
+/// The quic package loads a whole CA file into memory (890 KB for a system bundle) unless it is given certificates.
+/// It gets this one, and `hx_lazy_ca` drops the store that holds it before the first handshake: CA certificates are
+/// then read when a chain names them, as for TLS over TCP. It could not vouch for a server even if it stayed: it
+/// expired in 2000, is not a CA, names no host, and its key was never kept.
+priv const UNUSED_CA: str = "-----BEGIN CERTIFICATE-----
+MIIBUzCB+aADAgECAhQB7udnIHPOrvM/X8f32mItygpNNzAKBggqhkjOPQQDAjAR
+MQ8wDQYDVQQDDAZ1bnVzZWQwHhcNMDAwMTAxMDAwMDAwWhcNMDAwMTAyMDAwMDAw
+WjARMQ8wDQYDVQQDDAZ1bnVzZWQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATd
+9ff3Xpj7Paw0LIcgiwwnmG5qU3ju7p8Zgvu0zSoRslR95Q8vRr0oj9oYszW+KcIV
+18sDcY7+jv71hbvpbcywoy8wLTAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBQqMjAX
+OdLdSLmtPJAz8AUAwlNHizAKBggqhkjOPQQDAgNJADBGAiEA94owpmWC9TSorClQ
+QGULflkr+5a5HtVEfu+54rT1cLgCIQCaNyd66xD982wiBo+0rIoUcKONtkVFd/Ji
+GtcitwYS0Q==
+-----END CERTIFICATE-----
+"
+
+/// DNS-sized QUIC limits: the defaults reserve 4-16 MB windows per connection.
+priv fn transport(keep_alive_ms: u64) -> quic.TransportConfig {
+    quic.TransportConfig {
+        max_idle_timeout_ms: 30_000,
+        initial_max_data: 262_144,
+        initial_max_stream_data_bidi_local: 65_536,
+        initial_max_stream_data_bidi_remote: 16_384,
+        initial_max_stream_data_uni: 16_384,
+        initial_max_streams_bidi: 0,
+        initial_max_streams_uni: 8,
+        // A ping is two small packets; a new handshake after each idle close is certificate
+        // checks, and the next query waits for it.
+        keep_alive_ms,
+        handshake_timeout_ms: 5_000,
+        grease_quic_bit: false,
+    }
+}
+
+/// What HTTP/3 and DoQ share: one UDP socket and one QUIC connection with keep-alive, the check
+/// for a dead path and the reconnect. A dead connection stays until `reopen` replaces it.
+/// The connection is in `raw` for DoQ and in `h3` otherwise; the other list is empty.
+pub linear struct QuicPath {
+    sock: std.os.Fd,
+    h3: Vec<http.h3.Connection>,
+    raw: Vec<quic.Connection>,
+    doq: bool,
+    local: std.sys.SocketAddr,
+    addr: std.sys.SocketAddr,
+    /// The name or IP address the certificate must be valid for.
+    host: str,
+    token: u64,
+    /// The handshake has finished on this connection, and when.
+    up: bool,
+    up_since: u64,
+    keep_alive_ms: u64,
+    /// When the oldest request since the last packet from the server was sent, 0 for none.
+    asked: u64,
+    /// The time of the last call that brought one.
+    now: u64,
+    /// Why the connection is gone; reported once as `Closed`, then `down` until `reopen`.
+    dead: str,
+    down: bool,
+    /// A request was cancelled since the last flush.
+    cancelled: bool = false,
+}
+
+priv fn quic_destroy(move h3: Vec<http.h3.Connection>, move raw: Vec<quic.Connection>) needs { quic.Native } {
+    h3.drain_with { move c => c.destroy() }
+    raw.drain_with { move c => c.destroy() }
+}
+
+/// A UDP socket and a new connection to `addr`. Nothing is sent yet.
+priv fn quic_connect(tls: quic.ClientTlsCtx, addr: std.sys.SocketAddr, host: str, doq: bool, keep_alive_ms: u64, now: u64) -> (std.os.Fd, Vec<http.h3.Connection>, Vec<quic.Connection>, std.sys.SocketAddr) needs { quic.Native, std.sys.Net, std.sys.Random } fails { std.sys.IoError, http.h3.Error, quic.Error } {
+    let any = if addr.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    // Not connected: connect() fails while the network is down, send_to just fails that packet.
+    let sock = std.sys.bind_udp(any)?
+    errdefer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.set_nonblocking(sock, true)?
+    let local = any.with_port(std.sys.Net.local_port(sock)?)
+    if doq {
+        let conn = quic.Connection.client_with_tls(tls, host, transport(keep_alive_ms), local, addr, now)?
+        let raw: Vec<quic.Connection> = Vec.new_linear()
+        raw.push_linear(move conn)
+        return (move sock, Vec.new_linear(), move raw, local)
+    }
+    let conn = http.h3.Connection.client_with_tls(tls, host, transport(keep_alive_ms), http.h3.Config {}, local, addr, now)?
+    let h3: Vec<http.h3.Connection> = Vec.new_linear()
+    h3.push_linear(move conn)
+    (move sock, move h3, Vec.new_linear(), local)
+}
+
+/// The same, with the socket watched.
+priv fn quic_start(mut io: LinkIo, addr: std.sys.SocketAddr, host: str, doq: bool, token: u64, keep_alive_ms: u64, now: u64) -> (std.os.Fd, Vec<http.h3.Connection>, Vec<quic.Connection>, std.sys.SocketAddr) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { LinkError } {
+    if io.quic.len_linear() == 0 {
+        // It offers both protocols; each link checks that the server chose its own.
+        let unused = std.bytes.Bytes.new()
+        unused.push_str(UNUSED_CA)
+        let ctx: Option<quic.ClientTlsCtx> = try quic.ClientTlsCtx.new(quic.ClientConfig { alpn: ["h3", "doq"], ca_pem: .Some(unused), transport: transport(KEEP_ALIVE_MS) })
+        let .Some(c) = move ctx else { fail LinkError { why: "cannot set up TLS for QUIC" } }
+        io.quic.push_linear(move c)
+    }
+    let made: Option<(std.os.Fd, Vec<http.h3.Connection>, Vec<quic.Connection>, std.sys.SocketAddr)> = try quic_connect(io.quic[0], addr, host, doq, keep_alive_ms, now)
+    let .Some((sock, h3, raw, local)) = move made else { fail LinkError { why: "cannot open a UDP socket or a QUIC connection" } }
+    if (try io.watch(sock, token, false)) is .Err(_) {
+        quic_destroy(move h3, move raw)
+        std.sys.Net.close_quiet(move sock)
+        fail LinkError { why: "cannot watch its socket" }
+    }
+    (move sock, move h3, move raw, local)
+}
+
+/// One link less; the TLS context goes with the last.
+priv fn quic_unused(mut io: LinkIo) needs { quic.Native } {
+    io.quic_links -= 1
+    if io.quic_links == 0 { std.mem.replace(mut io.quic, Vec.new_linear()).drain_with { move c => c.close() } }
+}
+
+pub fn QuicPath.open(u: Upstream, doq: bool, mut io: LinkIo, token: u64, now: u64) -> QuicPath needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { LinkError } {
+    io.quic_links += 1
+    let (sock, h3, raw, local) = quic_start(mut io, u.addr, u.host, doq, token, KEEP_ALIVE_MS, now) catch {
+        LinkError { why } => {
+            quic_unused(mut io)
+            fail LinkError { why }
+        }
+    }
+    QuicPath { sock: move sock, h3: move h3, raw: move raw, doq, local, addr: u.addr, host: u.host.clone(), token, up: false, up_since: 0, keep_alive_ms: KEEP_ALIVE_MS, asked: 0, now, dead: "", down: false }
+}
+
+/// Replaces the connection with a new one on a new socket. On failure the old one stays.
+pub fn QuicPath.reopen(mut p: QuicPath, mut io: LinkIo, now: u64) needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { LinkError } {
+    let (sock, h3, raw, local) = quic_start(mut io, p.addr, p.host, p.doq, p.token, p.keep_alive_ms, now)?
+    let old = std.mem.replace(mut p.sock, move sock)
+    io.unwatch(old.borrow())
+    std.sys.Net.close_quiet(move old)
+    quic_destroy(std.mem.replace(mut p.h3, move h3), std.mem.replace(mut p.raw, move raw))
+    p.local = local
+    p.up = false
+    p.asked = 0
+    p.now = now
+    p.dead = ""
+    p.down = false
+    p.cancelled = false
+}
+
+pub fn QuicPath.close(move p: QuicPath, mut io: LinkIo) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    let QuicPath { sock, h3, raw, .. } = move p
+    quic_destroy(move h3, move raw)
+    io.unwatch(sock.borrow())
+    std.sys.Net.close_quiet(move sock)
+    quic_unused(mut io)
+}
+
+priv fn QuicPath.is_closed(p: QuicPath) -> bool needs { quic.Native } {
+    if p.doq { p.raw[0].is_closed() } else { p.h3[0].is_closed() }
+}
+
+priv fn QuicPath.next_timer(p: QuicPath) -> u64 needs { quic.Native } {
+    (if p.doq { p.raw[0].next_expiry_ns() } else { p.h3[0].next_expiry_ns() }) ?? std.u64.MAX
+}
+
+/// How many packets QUIC took: junk from the server's address does not count as an answer.
+priv fn QuicPath.accepted(p: QuicPath) -> u64 needs { quic.Native } {
+    (if p.doq { p.raw[0].stats() } else { p.h3[0].stats() }).pkt_recv
+}
+
+pub fn QuicPath.ready(p: QuicPath) -> bool needs { quic.Native } {
+    p.up && !p.down && !p.is_closed()
+}
+
+/// A request was sent: an answer or at least an ACK is due.
+pub fn QuicPath.sent(mut p: QuicPath, now: u64) {
+    if p.asked == 0 { p.asked = now }
+}
+
+/// Feeds every datagram waiting on the socket to the connection.
+pub fn QuicPath.receive(mut p: QuicPath, mut io: LinkIo, now: u64) needs { quic.Native, std.sys.Net } {
+    p.now = now
+    for _ in 0..MAX_BATCH {
+        io.buf.clear()
+        let info = std.sys.Net.recv_from(p.sock, mut io.buf, 2048) catch { _ => return }
+        // A socket that waits for `reopen` is still read, so that it does not stay readable.
+        if info.addr != p.addr || p.down { continue }
+        let seen = p.accepted()
+        // QUIC says only that TLS failed, not why: a certificate outside its dates is one cause.
+        let refused = if p.doq {
+            (try p.raw[0].read_packet(io.buf.view_of()[0..info.len], p.local, p.addr, now)) is .Err(e) && e is .TlsError
+        } else {
+            (try p.h3[0].read_packet(io.buf.view_of()[0..info.len], p.local, p.addr, now)) is .Err(.Transport { detail }) && detail.contains("TlsError")
+        }
+        if refused { io.clock_reason = "certificate refused" }
+        if p.accepted() != seen { p.asked = 0 }
+    }
+}
+
+/// Runs the connection's timer, looks for a silent path and sends every packet that is ready.
+pub fn QuicPath.flush(mut p: QuicPath, mut io: LinkIo, now: u64) needs { quic.Native, std.sys.Net } {
+    p.now = now
+    if p.down || !p.dead.is_empty() { return }
+    if p.next_timer() <= now {
+        if p.doq {
+            let _ = try p.raw[0].handle_expiry(now)
+        } else {
+            let _ = try p.h3[0].handle_expiry(now)
+        }
+    }
+    if p.asked != 0 && now >= p.asked + SILENT_NS {
+        p.dead = "no reply"
+        return
+    }
+    let sent = loop {
+        io.buf.clear()
+        let wrote: Option<u64> = if p.doq { try p.raw[0].write_packet(mut io.buf, now) } else { try p.h3[0].write_packet(mut io.buf, now) }
+        let .Some(n) = wrote else { break false }
+        if n == 0 { break true }
+        if (try std.sys.Net.send_to(p.sock, p.addr, io.buf)) is .Err(e) {
+            // A full socket buffer loses one packet, which QUIC sends again.
+            break e.kind is std.sys.IoKind.WouldBlock
+        }
+        // A cancel that sends a packet is waited for like a request; one that sends nothing is not.
+        if std.mem.take(mut p.cancelled) { p.sent(now) }
+    }
+    p.cancelled = false
+    if !sent || p.is_closed() {
+        p.dead = match (if p.doq { p.raw[0].close_info() } else { p.h3[0].close_info() }) {
+            .Some(info) => "closed, code ${info.code} ${info.reason}",
+            .None => if p.up { "idle or send error" } else { "no handshake" },
+        }
+    } else if !p.up && (if p.doq { p.raw[0].is_handshake_completed() } else { p.h3[0].is_handshake_completed() }) {
+        if p.doq && !(p.raw[0].negotiated_alpn() == .Some("doq")) {
+            p.dead = "the server does not speak DNS over QUIC on this port"
+            return
+        }
+        p.up = true
+        p.up_since = now
+    }
+}
+
+pub fn QuicPath.next_expiry(p: QuicPath) -> u64 needs { quic.Native } {
+    if p.down { return std.u64.MAX }
+    if p.asked != 0 { std.num.min(p.next_timer(), p.asked + SILENT_NS) } else { p.next_timer() }
+}
+
+/// The server closed the connection. Before its second ping: its idle timeout is shorter than
+/// our ping interval, so the next connection pings twice as often.
+pub fn QuicPath.peer_closed(mut p: QuicPath) {
+    if p.up && p.now - p.up_since < 2 * p.keep_alive_ms * 1_000_000 && p.keep_alive_ms >= 4000 { p.keep_alive_ms /= 2 }
+}
+
+/// Why the connection died, once.
+pub fn QuicPath.take_dead(mut p: QuicPath) -> Option<str> {
+    if p.dead.is_empty() { .None } else { .Some(std.mem.take(mut p.dead)) }
+}

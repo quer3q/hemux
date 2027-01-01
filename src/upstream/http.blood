@@ -1,0 +1,547 @@
+namespace hemux
+
+priv const DOH_TYPE: str = "application/dns-message"
+priv const MAX_ANSWER: u64 = 65_535
+priv const MAX_HEAD: u64 = 16_384
+/// A handshake, an answer or a ping reply that takes longer means the connection is dead.
+priv const WAIT_NS: u64 = 5_000_000_000
+priv const IDLE_NS: u64 = 60_000_000_000
+priv const PING_NS: u64 = 30_000_000_000
+priv const MAX_QUEUE: u64 = 64
+priv const REFUSED_STREAM: u32 = 7
+
+priv struct Request {
+    id: u64,
+    wire: Vec<u8>,
+    /// On how many new connections it was sent. One that answered before and then dies does not
+    /// count: servers close idle connections, and that must not cost a query.
+    tries: u8,
+    /// False after `cancel`: the answer is read and dropped.
+    wanted: bool,
+    /// Its HTTP/2 stream.
+    stream: u32,
+}
+
+priv linear struct Conn {
+    tls: TlsStream,
+    slot: u64,
+    h2: http.H2Conn,
+    /// The HTTP/2 preface and settings, sent when the server chooses h2.
+    hello: std.bytes.Bytes,
+    is_h2: bool,
+    up: bool,
+    /// Gets no new requests: GOAWAY, idle, or an HTTP/1.1 server that closes after this answer.
+    draining: bool,
+    /// It has answered a request.
+    served: bool,
+    /// Unusable; why, for a connection that never came up or went silent.
+    broken: bool,
+    why: str,
+    /// HTTP/1.1: the answer so far.
+    rx: std.bytes.Bytes,
+    /// Sent and not answered, oldest first.
+    open: Vec<Request>,
+    /// When the oldest request, handshake or ping since the last bytes from the server was sent, 0 for none.
+    due: u64,
+    /// A ping went out for `due`, to tell a slow answer from a dead connection.
+    pinged: bool = false,
+    /// The last request, answer or ping.
+    used: u64,
+}
+
+/// DoH over HTTP/2 or HTTP/1.1, whichever the server chooses; ODoH sends its messages to the relay with it. Connections are made on demand:
+/// one for HTTP/2, up to two with one request each for HTTP/1.1.
+pub linear struct HttpLink {
+    addr: std.sys.SocketAddr,
+    host: str,
+    authority: str,
+    path: str,
+    /// The content type of requests and answers.
+    kind: str,
+    base: u64,
+    keep_open: bool,
+    conns: Vec<Conn>,
+    /// Requests that wait for a connection.
+    queue: Vec<Request>,
+    events: Vec<LinkEvent>,
+    next_id: u64,
+    /// A connection came up since the last `Closed`.
+    proven: bool,
+    /// The server refused a second connection beside a good one.
+    single: bool = false,
+    out: std.bytes.Bytes,
+}
+
+/// Starts the first connection, which shows whether the upstream works. `keep_open` keeps an
+/// HTTP/2 connection alive with a PING every 30 s; otherwise it is closed after 60 s without queries.
+pub fn HttpLink.open(u: Upstream, path: str, kind: str, mut io: LinkIo, base: u64, now: u64, keep_open: bool) -> HttpLink needs { Tls, std.sys.Net, std.sys.Poll } fails { LinkError } {
+    if io.tls is .None { fail LinkError { why: "TLS is not set up" } }
+    let l = HttpLink { addr: u.addr, host: u.host.clone(), authority: u.authority.clone(), path: path.clone(), kind: kind.clone(), base, keep_open, conns: Vec.new_linear(), queue: [], events: [], next_id: 0, proven: false, out: std.bytes.Bytes.new() }
+    // Not an error of the config: the server tries again after its backoff.
+    if (try l.connect(mut io, now)) is .Err(e) { l.events.push(.Closed { why: e.why.clone() }) }
+    l
+}
+
+/// A new first connection after `Closed`.
+pub fn HttpLink.reopen(mut l: HttpLink, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } fails { LinkError } {
+    l.connect(mut io, now)?
+}
+
+/// Whether `ask` takes queries: a connection is up, or one was and the next is made on demand.
+pub fn HttpLink.ready(l: HttpLink) -> bool { l.proven }
+
+pub fn HttpLink.close(move l: HttpLink, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll } {
+    l.drop_all(mut io)
+    let HttpLink { conns, .. } = move l
+    conns.drain_with { move c => {
+        let Conn { tls, .. } = move c
+        tls.close()
+    } }
+}
+
+priv fn HttpLink.connect(mut l: HttpLink, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } fails { LinkError } {
+    let .Some(ctx) = io.tls else { fail LinkError { why: "TLS is not set up" } }
+    let tls = TlsStream.start(ctx, l.addr, l.host, ["h2", "http/1.1"]) catch {
+        std.sys.IoError { kind, .. } => fail LinkError { why: "cannot connect: ${kind.message()}" },
+    }
+    let slot: u64 = if l.conns.len_linear() > 0 && l.conns[0].slot == 0 { 1 } else { 0 }
+    tls.register(mut io.poller, l.base + slot)
+    let hello = std.bytes.Bytes.new()
+    // The window defaults are 64 KB for a stream and for the connection.
+    let h2 = http.H2Conn.open(.Client, http.H2Config { max_body: MAX_ANSWER, max_buffered: 1_048_576 }, mut hello)
+    l.conns.push_linear(Conn { tls: move tls, slot, h2: move h2, hello: move hello, is_h2: false, up: false, draining: false, served: false, broken: false, why: "", rx: std.bytes.Bytes.new(), open: [], due: now, used: now })
+}
+
+/// Closes connection `ci`. Its requests go to another connection, or fail when that was tried already.
+priv fn HttpLink.drop_conn(mut l: HttpLink, ci: u64, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll } {
+    let .Ok(c) = try l.conns.swap_remove(ci) else { return }
+    let Conn { tls, open, .. } = move c
+    io.unwatch(tls.fd())
+    tls.close()
+    for r in open { l.again(r, true) }
+}
+
+priv fn HttpLink.drop_all(mut l: HttpLink, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll } {
+    for i in 0..l.conns.len_linear() { l.conns[i].open.clear() }
+    while l.conns.len_linear() > 0 { l.drop_conn(0, mut io) }
+    l.queue.clear()
+}
+
+/// The upstream does not work: every request is lost and the server opens the link again later.
+priv fn HttpLink.fail(mut l: HttpLink, why: str, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll } {
+    l.drop_all(mut io)
+    l.proven = false
+    if date_refusal(why) { io.clock_reason = why.clone() }
+    l.events.push(.Closed { why: why.clone() })
+}
+
+/// A request whose connection did not answer it.
+priv fn HttpLink.again(mut l: HttpLink, r: Request, retry: bool) {
+    if !r.wanted { return }
+    if retry && r.tries < 2 {
+        l.queue.push(Request { id: r.id, wire: r.wire.clone(), tries: r.tries, wanted: true, stream: 0 })
+    } else {
+        l.events.push(.Failed { id: r.id })
+    }
+}
+
+priv fn HttpLink.came_up(mut l: HttpLink, ci: u64, now: u64) needs { Tls } {
+    l.conns[ci].up = true
+    l.conns[ci].due = 0
+    l.conns[ci].used = now
+    l.conns[ci].is_h2 = l.conns[ci].tls.alpn() == "h2"
+    if l.conns[ci].is_h2 {
+        let hello = std.mem.take(mut l.conns[ci].hello)
+        let _ = l.conns[ci].tls.write(hello)
+    }
+    l.proven = true
+}
+
+/// Sends request `r` on connection `ci`. False when the connection takes no more now; `r` is queued again.
+priv fn HttpLink.send(mut l: HttpLink, ci: u64, move r: Request, now: u64) -> bool needs { Tls } {
+    let out = std.mem.take(mut l.out)
+    out.clear()
+    if l.conns[ci].is_h2 {
+        let m = http.H2Message { headers: [
+            http.H2Field.new(":method", "POST"),
+            http.H2Field.new(":scheme", "https"),
+            http.H2Field.new(":authority", l.authority),
+            http.H2Field.new(":path", l.path),
+            http.H2Field.new("content-type", l.kind),
+            http.H2Field.new("accept", l.kind),
+            http.H2Field.new("content-length", "${r.wire.len()}"),
+        ], body: r.wire.clone() }
+        let sent = try l.conns[ci].h2.request(move m, mut out)
+        match sent {
+            .Ok(stream) => r.stream = stream,
+            .Err(_) => {
+                l.out = move out
+                // With streams open it is the server's limit of streams; without, this request is refused.
+                if l.conns[ci].h2.active() == 0 {
+                    l.events.push(.Failed { id: r.id })
+                    return true
+                }
+                let _ = try l.queue.insert(0, move r)
+                return false
+            }
+        }
+    } else {
+        out.push_str("POST ${l.path} HTTP/1.1\r\nHost: ${l.authority}\r\nContent-Type: ${l.kind}\r\nAccept: ${l.kind}\r\nContent-Length: ${r.wire.len()}\r\n\r\n")
+        out.push_bytes(r.wire)
+    }
+    if !l.conns[ci].tls.write(out) { l.conns[ci].broken = true }
+    l.out = move out
+    if !l.conns[ci].served { r.tries += 1 }
+    l.conns[ci].open.push(move r)
+    if l.conns[ci].due == 0 { l.conns[ci].due = now }
+    l.conns[ci].used = now
+    true
+}
+
+/// Gives the waiting requests to connections, and starts a connection when one is missing.
+priv fn HttpLink.pump(mut l: HttpLink, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    while !l.queue.is_empty() {
+        let free: Option<u64> = .None
+        let starting = false
+        let usable: u64 = 0
+        let h2 = false
+        for i in 0..l.conns.len_linear() {
+            if l.conns[i].draining || l.conns[i].broken { continue }
+            usable += 1
+            if !l.conns[i].up {
+                starting = true
+            } else if l.conns[i].is_h2 {
+                h2 = true
+                free = .Some(i)
+            } else if l.conns[i].open.is_empty() {
+                free = .Some(i)
+            }
+        }
+        if free is .Some(ci) {
+            let .Ok(r) = try l.queue.remove(0) else { return }
+            if !l.send(ci, move r, now) { return }
+            continue
+        }
+        // HTTP/1.1 has one request on a connection, so a second connection takes the next one.
+        if !starting && !h2 && l.conns.len_linear() < 2 && usable < (if l.single { 1 } else { 2 }) {
+            if (try l.connect(mut io, now)) is .Err(e) {
+                if usable > 0 { l.single = true } else { l.fail(e.why, mut io) }
+            }
+        }
+        return
+    }
+}
+
+priv fn HttpLink.take_open(mut l: HttpLink, ci: u64, stream: u32) -> Option<Request> {
+    for i in 0..l.conns[ci].open.len() {
+        if l.conns[ci].open[i].stream == stream { return (try l.conns[ci].open.remove(i)).ok() }
+    }
+    .None
+}
+
+priv fn HttpLink.answer(mut l: HttpLink, r: Request, ok: bool, move body: std.bytes.Bytes) {
+    if !r.wanted { return }
+    if ok && body.len() <= MAX_ANSWER {
+        l.events.push(.Answer { id: r.id, body: move body })
+    } else {
+        l.events.push(.Failed { id: r.id })
+    }
+}
+
+priv fn HttpLink.h2_event(mut l: HttpLink, ci: u64, move ev: http.H2Event, now: u64) {
+    match move ev {
+        .Message { stream, message } => {
+            let .Some(r) = l.take_open(ci, stream) else { return }
+            l.conns[ci].used = now
+            l.conns[ci].served = true
+            let ok = (http.h2_text(message.headers, ":status") catch { _ => "" }) == "200"
+                && (http.h2_text(message.headers, "content-type") catch { _ => "" }) == l.kind
+            l.answer(r, ok, std.bytes.Bytes.from_vec(message.body))
+        }
+        .Reset { stream, code } => {
+            let .Some(r) = l.take_open(ci, stream) else { return }
+            // `send` counts only the tries on a new connection; a refusal counts on any, or a
+            // server that refuses every time gets the request until its deadline.
+            if code == REFUSED_STREAM && l.conns[ci].served { r.tries += 1 }
+            l.again(r, code == REFUSED_STREAM)
+        }
+        .GoAway { last, .. } => {
+            l.conns[ci].draining = true
+            // The server did not look at streams above `last`: they go to a new connection.
+            let i: u64 = 0
+            while i < l.conns[ci].open.len() {
+                if l.conns[ci].open[i].stream <= last {
+                    i += 1
+                    continue
+                }
+                if (try l.conns[ci].open.remove(i)) is .Ok(r) { l.again(r, true) }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn HttpLink.h2_bytes(mut l: HttpLink, ci: u64, src: [u8], now: u64) needs { Tls } {
+    let out = std.mem.take(mut l.out)
+    out.clear()
+    let at: u64 = 0
+    loop {
+        let before = at
+        let got = try l.conns[ci].h2.receive(src, mut at, mut out)
+        match move got {
+            .Ok(.Some(ev)) => l.h2_event(ci, move ev, now),
+            .Ok(.None) => break,
+            .Err(e) => {
+                // A stream error leaves the connection usable; its request gets no answer.
+                if e.stream == 0 || at == before {
+                    l.conns[ci].broken = true
+                    break
+                }
+                if l.take_open(ci, e.stream) is .Some(r) { l.again(r, false) }
+            }
+        }
+    }
+    if !out.is_empty() && !l.conns[ci].tls.write(out) { l.conns[ci].broken = true }
+    l.out = move out
+}
+
+/// One step of reading an HTTP/1.1 answer.
+pub enum H1Step {
+    More,
+    /// Not an answer this link can read: the connection is of no use any more.
+    Bad,
+    /// A 1xx response of `used` bytes; the answer follows.
+    Interim { used: u64 },
+    /// `ok`: status 200 with the content type asked for. `close`: the server closes the connection after it.
+    Done { ok: bool, body: std.bytes.Bytes, used: u64, close: bool },
+}
+
+priv fn header(headers: str, name: str) -> str {
+    for line in headers.split("\r\n") {
+        let .Ok(colon) = try line.find(":") else { continue }
+        if std.text.eq_ignore_ascii_case(line[..colon], name) { return line[colon + 1..].trim() }
+    }
+    ""
+}
+
+/// Reads one HTTP/1.1 response from the start of `rx`. `eof`: the server closed the connection.
+/// `kind` is the content type it must have, empty for any.
+pub fn h1_answer(rx: [u8], eof: bool, kind: str) -> H1Step {
+    let to = std.num.min(rx.len(), MAX_HEAD + 4)
+    let end = std.bytes.find(rx, 0, to, b"\r\n\r\n") + 4
+    if end > to { return if eof || rx.len() > MAX_HEAD { .Bad } else { .More } }
+    let head = http.parse_reply_head(rx[..end], false) catch { _ => return .Bad }
+    if head.status < 200 { return .Interim { used: end } }
+    let ok = head.status == 200 && (kind.is_empty() || std.text.eq_ignore_ascii_case(header(head.headers, "content-type"), kind))
+    let close = head.minor == 0 || std.text.ascii_lower_str(header(head.headers, "connection")).contains("close")
+    let body = std.bytes.Bytes.new()
+    let have = rx.len() - end
+    let used = match head.framing {
+        .Empty => end,
+        .Sized { len } => {
+            if len > MAX_ANSWER { return .Bad }
+            if have < len { return if eof { .Bad } else { .More } }
+            body.push_bytes(rx[end..end + len])
+            end + len
+        }
+        .Chunked => {
+            let d = http.ChunkedDecoder.new()
+            let n = d.feed_bounded(rx[end..], mut body, MAX_ANSWER) catch { _ => return .Bad }
+            if !d.is_done() { return if eof { .Bad } else { .More } }
+            end + n
+        }
+        .UntilClose => {
+            if have > MAX_ANSWER { return .Bad }
+            if !eof { return .More }
+            body.push_bytes(rx[end..])
+            close = true
+            rx.len()
+        }
+    }
+    .Done { ok, body: move body, used, close }
+}
+
+priv fn HttpLink.h1_answers(mut l: HttpLink, ci: u64, eof: bool, now: u64) {
+    loop {
+        if l.conns[ci].open.is_empty() {
+            // Bytes that nobody asked for.
+            if !l.conns[ci].rx.is_empty() { l.conns[ci].broken = true }
+            return
+        }
+        if l.conns[ci].rx.is_empty() { return }
+        match h1_answer(l.conns[ci].rx, eof, l.kind) {
+            .More => return,
+            .Bad => {
+                l.conns[ci].broken = true
+                return
+            }
+            .Interim { used } => l.conns[ci].rx.consume(used),
+            .Done { ok, body, used, close } => {
+                l.conns[ci].rx.consume(used)
+                l.conns[ci].used = now
+                l.conns[ci].served = true
+                if close { l.conns[ci].draining = true }
+                if (try l.conns[ci].open.remove(0)) is .Ok(r) { l.answer(r, ok, move body) }
+            }
+        }
+    }
+}
+
+priv fn HttpLink.read(mut l: HttpLink, ci: u64, now: u64) needs { Tls, std.sys.Net } {
+    l.conns[ci].tls.receive()
+    // The server's first HTTP/2 frames can come with the end of the handshake.
+    if l.conns[ci].tls.state() is .Up && !l.conns[ci].up { l.came_up(ci, now) }
+    let buf = [0u8; 16384]
+    let got = false
+    loop {
+        let n = l.conns[ci].tls.read(mut buf)
+        if n == 0 || l.conns[ci].broken { break }
+        got = true
+        if l.conns[ci].is_h2 {
+            l.h2_bytes(ci, buf[..n], now)
+        } else if l.conns[ci].rx.len() + n > MAX_HEAD + 2 * MAX_ANSWER {
+            l.conns[ci].broken = true
+        } else {
+            l.conns[ci].rx.push_bytes(buf[..n])
+        }
+    }
+    if !l.conns[ci].is_h2 { l.h1_answers(ci, false, now) }
+    if got { l.conns[ci].pinged = false }
+    if l.conns[ci].up && got { l.conns[ci].due = if l.conns[ci].open.is_empty() { 0 } else { now } }
+}
+
+/// Takes away connections that ended, then moves the queue on.
+priv fn HttpLink.settle(mut l: HttpLink, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < l.conns.len_linear() {
+        let closed = l.conns[i].tls.state() is .Closed
+        if closed || l.conns[i].broken {
+            // A connection that went silent is reported like one that never came up.
+            if !l.conns[i].up || !l.conns[i].why.is_empty() {
+                if !l.conns[i].up && l.conns.len_linear() == 2 && l.conns[1 - i].up && !l.conns[1 - i].draining && !l.conns[1 - i].broken {
+                    l.single = true
+                    l.drop_conn(i, mut io)
+                    continue
+                }
+                let why = if l.conns[i].why.is_empty() { l.conns[i].tls.why() } else { l.conns[i].why.clone() }
+                l.fail(why, mut io)
+                return
+            }
+            // An HTTP/1.1 answer without a length ends where the connection does.
+            if closed && !l.conns[i].is_h2 && !l.conns[i].broken { l.h1_answers(i, true, now) }
+            l.drop_conn(i, mut io)
+            continue
+        }
+        if l.conns[i].tls.state() is .Up && !l.conns[i].up { l.came_up(i, now) }
+        if l.conns[i].up && l.conns[i].draining && l.conns[i].open.is_empty() {
+            l.drop_conn(i, mut io)
+            continue
+        }
+        i += 1
+    }
+    l.pump(mut io, now)
+}
+
+// shortcut: 512 pings in a row without a query make the HTTP/2 code close the connection (its limit of frames without progress); the next query opens a new one
+priv fn HttpLink.ping(mut l: HttpLink, ci: u64) needs { Tls } {
+    if !l.conns[ci].tls.write(b"\x00\x00\x08\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00") { l.conns[ci].broken = true }
+}
+
+priv fn HttpLink.timers(mut l: HttpLink, now: u64) needs { Tls } {
+    for i in 0..l.conns.len_linear() {
+        if l.conns[i].due != 0 && now >= l.conns[i].due + WAIT_NS {
+            l.conns[i].broken = true
+            l.conns[i].why = "no answer from the server"
+        }
+        if l.conns[i].up && l.conns[i].is_h2 && !l.conns[i].broken && l.conns[i].due != 0 && !l.conns[i].pinged && now >= l.conns[i].due + WAIT_NS / 2 {
+            l.ping(i)
+            l.conns[i].pinged = true
+        }
+        if !l.conns[i].up || l.conns[i].draining || l.conns[i].broken || !l.conns[i].open.is_empty() { continue }
+        if l.keep_open && l.conns[i].is_h2 {
+            if now >= l.conns[i].used + PING_NS {
+                l.ping(i)
+                l.conns[i].used = now
+                l.conns[i].due = now
+            }
+        } else if now >= l.conns[i].used + IDLE_NS {
+            l.conns[i].draining = true
+        }
+    }
+}
+
+/// Queues the DNS query `wire`; `.None` when the link is not ready or 64 queries already wait.
+pub fn HttpLink.ask(mut l: HttpLink, wire: [u8], mut io: LinkIo, now: u64) -> Option<u64> needs { Tls, std.sys.Net, std.sys.Poll } {
+    if !l.proven || l.queue.len() >= MAX_QUEUE || wire.len() > MAX_ANSWER { return .None }
+    let id = l.next_id
+    l.next_id += 1
+    l.queue.push(Request { id, wire: wire.to_vec(), tries: 0, wanted: true, stream: 0 })
+    l.pump(mut io, now)
+    .Some(id)
+}
+
+pub fn HttpLink.cancel(mut l: HttpLink, id: u64, mut io: LinkIo) needs { Tls } {
+    l.queue.retain { r => r.id != id }
+    for ci in 0..l.conns.len_linear() {
+        for i in 0..l.conns[ci].open.len() {
+            if l.conns[ci].open[i].id != id { continue }
+            // HTTP/1.1 has to read the answer to get to the next one.
+            l.conns[ci].open[i].wanted = false
+            if l.conns[ci].is_h2 {
+                let stream = l.conns[ci].open[i].stream
+                io.buf.clear()
+                l.conns[ci].h2.cancel(stream, mut io.buf)
+                let _ = l.conns[ci].tls.write(io.buf)
+                let _ = try l.conns[ci].open.remove(i)
+                // No answer is due now, but `due` stays: the reply to a ping shows that the server is still there.
+                if l.conns[ci].open.is_empty() { l.ping(ci) }
+            }
+            return
+        }
+    }
+}
+
+/// The socket in `slot` (0 or 1) has an event.
+pub fn HttpLink.receive(mut l: HttpLink, slot: u64, ev: std.sys.PollEvent, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    for i in 0..l.conns.len_linear() {
+        if l.conns[i].slot != slot { continue }
+        if ev.writable { l.conns[i].tls.flush() }
+        if ev.readable || ev.hangup || ev.error { l.read(i, now) }
+        break
+    }
+    l.settle(mut io, now)
+}
+
+/// Runs the timers that are due, sends what is ready and keeps the poller in step with the sockets.
+pub fn HttpLink.flush(mut l: HttpLink, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    l.timers(now)
+    // Sending can end a connection, and its requests then need another one.
+    for _ in 0..3 {
+        l.settle(mut io, now)
+        let ended = false
+        for i in 0..l.conns.len_linear() {
+            l.conns[i].tls.flush()
+            if l.conns[i].tls.state() is .Closed { ended = true }
+        }
+        if !ended { break }
+    }
+    for i in 0..l.conns.len_linear() { l.conns[i].tls.register(mut io.poller, l.base + l.conns[i].slot) }
+}
+
+pub fn HttpLink.next_expiry(l: HttpLink) -> u64 {
+    let next = std.u64.MAX
+    for i in 0..l.conns.len_linear() {
+        // Left over from `flush`: it is taken away by the next one.
+        if l.conns[i].broken || l.conns[i].tls.state() is .Closed { return 0 }
+        if l.conns[i].due != 0 { next = std.num.min(next, l.conns[i].due + (if l.conns[i].up && l.conns[i].is_h2 && !l.conns[i].pinged { WAIT_NS / 2 } else { WAIT_NS })) }
+        if l.conns[i].up && !l.conns[i].draining && l.conns[i].open.is_empty() {
+            next = std.num.min(next, l.conns[i].used + (if l.keep_open && l.conns[i].is_h2 { PING_NS } else { IDLE_NS }))
+        }
+    }
+    next
+}
+
+pub fn HttpLink.next_event(mut l: HttpLink) -> Option<LinkEvent> {
+    if l.events.is_empty() { return .None }
+    (try l.events.remove(0)).ok()
+}

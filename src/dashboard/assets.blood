@@ -1,0 +1,30 @@
+namespace hemux
+
+// The page files, gzip-compressed, in a C file that scripts/build.sh generates into gen/.
+// main must `provide { Assets }`.
+
+shareable extern service Assets {
+    fn size(id: u32) -> i32 = "hx_asset_size"
+    fn copy(id: u32, offset: u64, mut out: [u8]) -> i32 = "hx_asset"
+}
+
+/// The only policy the page needs: its own files, WebAssembly, no inline script or style.
+pub const ASSET_CSP: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+pub struct Asset {
+    pub id: u32,
+    pub content_type: str,
+}
+
+/// The file a `GET` path names; every one is sent with `Content-Encoding: gzip`.
+pub fn asset_at(path: str) -> Option<Asset> {
+    let (id, kind): (u32, str) = match path {
+        "/" => (0, "text/html; charset=utf-8"),
+        "/loader.js" => (1, "text/javascript; charset=utf-8"),
+        "/app.wasm" => (2, "application/wasm"),
+        "/style.css" => (3, "text/css; charset=utf-8"),
+        "/icon.svg" => (4, "image/svg+xml"),
+        _ => return .None,
+    }
+    .Some(Asset { id, content_type: kind })
+}

@@ -1,0 +1,372 @@
+namespace hemux
+
+/// The listener; connection `slot` has `TOKEN_API + 1 + slot`.
+pub const TOKEN_API: u64 = 4
+priv const MAX_CONNS: u64 = 4
+priv const MAX_REQUEST: u64 = 73_728
+priv const API_IDLE_NS: u64 = 10_000 * MS
+priv const API_CHUNK: u64 = 16_384
+priv const MAX_TRIES: u64 = 5
+priv const TRY_NS: u64 = 60_000 * MS
+const PLAIN: str = "text/plain; charset=utf-8"
+
+/// One request and its answer; the connection closes after it.
+priv linear struct ApiConn {
+    fd: std.os.Fd,
+    slot: u64,
+    id: u64,
+    /// IPv4 bits of the client, 0 when unknown.
+    ip: u32,
+    rx: std.bytes.Bytes,
+    scan: u64,
+    tx: std.bytes.Bytes,
+    /// The page file that follows `tx`, and how much of it went into `tx`.
+    asset: Option<u32>,
+    asset_at: u64,
+    seen: u64,
+    /// The request is read; the answer is in `tx` or still being made.
+    answered: bool,
+    waiting: bool,
+    closing: bool,
+}
+
+/// A request that carries the token and is not answered yet.
+pub struct ApiRequest {
+    pub conn: u64,
+    pub post: bool,
+    pub path: str,
+    pub query: str,
+    pub body: str,
+}
+
+priv struct Tries {
+    ip: u32,
+    count: u64,
+    at: u64,
+}
+
+/// The dashboard's HTTP/1.1 server: listener, connections, login. It answers the page files and
+/// `/login` itself and hands every other request with the right token to the server.
+pub linear struct Api {
+    /// Empty once the dashboard is turned off and only the last answers go out.
+    listener: Vec<std.os.Fd>,
+    conns: Vec<ApiConn>,
+    token: str,
+    tries: Vec<Tries>,
+    next_id: u64,
+    /// The listener is not watched while every connection is in use.
+    full: bool,
+}
+
+/// A listening socket for the dashboard, not watched yet.
+pub fn api_listen(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    fd
+}
+
+/// Empty when the system gives no random bytes: then nobody can log in.
+priv fn new_token() -> str needs { std.sys.Random } {
+    std.text.to_hex(std.sys.Random.bytes(16) catch { _ => [] })
+}
+
+pub fn Api.open(move fd: std.os.Fd, mut poller: std.sys.Poller) -> Api needs { std.sys.Poll, std.sys.Random } {
+    let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), token(TOKEN_API), std.sys.Interest.of(.Readable))
+    let listener: Vec<std.os.Fd> = Vec.new_linear()
+    listener.push_linear(move fd)
+    Api { listener: move listener, conns: Vec.new_linear(), token: new_token(), tries: [], next_id: 0, full: false }
+}
+
+/// Every page that is logged in has to log in again.
+pub fn Api.forget_logins(mut a: Api) needs { std.sys.Random } { a.token = new_token() }
+
+/// Stops listening; open connections still get their answers.
+pub fn Api.stop(mut a: Api, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    std.mem.replace(mut a.listener, Vec.new_linear()).drain_with { move fd =>
+        if !a.full { let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow()) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    a.full = false
+}
+
+/// Listens on `fd` from now on.
+pub fn Api.relisten(mut a: Api, move fd: std.os.Fd, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    a.stop(mut poller)
+    if a.conns.len_linear() < MAX_CONNS {
+        let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), token(TOKEN_API), std.sys.Interest.of(.Readable))
+    } else {
+        a.full = true
+    }
+    a.listener.push_linear(move fd)
+}
+
+/// Stopped and nothing left to send.
+pub fn Api.done(a: Api) -> bool { a.listener.len_linear() == 0 && a.conns.len_linear() == 0 }
+
+pub fn Api.close(move a: Api, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    a.stop(mut poller)
+    let Api { listener, conns, .. } = move a
+    listener.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    conns.drain_with { move c =>
+        let ApiConn { fd, .. } = move c
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+pub fn Api.accept(mut a: Api, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    while a.listener.len_linear() == 1 && a.conns.len_linear() < MAX_CONNS {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(a.listener[0]) else { return }
+        let slot = loop (n: u64 = 0) {
+            let used = false
+            for i in 0..a.conns.len_linear() { used = used || a.conns[i].slot == n }
+            if !used { break n }
+            continue(n + 1)
+        }
+        if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), token(TOKEN_API + 1 + slot), std.sys.Interest.of(.Readable))) is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        // shortcut: std gives the peer address only for IPv4, so all IPv6 clients share the login tries; add a getpeername for IPv6 when someone locks others out
+        let ip = std.os.peer_addr(fd) catch { _ => 0 }
+        a.conns.push_linear(ApiConn {
+            fd: move fd, slot, id: a.next_id, ip, rx: std.bytes.Bytes.new(), scan: 0, tx: std.bytes.Bytes.new(),
+            asset: .None, asset_at: 0, seen: now, answered: false, waiting: false, closing: false,
+        })
+        a.next_id += 1
+    }
+    // Others wait in the listen queue; watching the listener would wake the loop for nothing.
+    if a.listener.len_linear() == 1 && !a.full && a.conns.len_linear() >= MAX_CONNS {
+        a.full = true
+        let _ = try std.sys.Poll.deregister_fd(mut poller, a.listener[0].borrow())
+    }
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Content Too Large",
+        429 => "Too Many Requests",
+        _ => "Error",
+    }
+}
+
+priv fn ApiConn.head(mut c: ApiConn, status: u16, kind: str, len: u64, more: str) {
+    c.tx.push_str("HTTP/1.1 $status ${reason(status)}\r\nContent-Type: $kind\r\nContent-Length: $len\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n$more\r\n")
+    c.answered = true
+    c.waiting = false
+}
+
+priv fn Api.say(mut a: Api, i: u64, status: u16, kind: str, body: [u8], mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, Assets } {
+    a.conns[i].head(status, kind, body.len, "")
+    a.conns[i].tx.push_bytes(body)
+    a.write(i, mut poller, now)
+}
+
+/// The answer to the request of connection `conn`; nothing happens when it is gone.
+pub fn Api.reply(mut a: Api, conn: u64, status: u16, kind: str, body: [u8], mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, Assets } {
+    for i in 0..a.conns.len_linear() {
+        if a.conns[i].id == conn && (!a.conns[i].answered || a.conns[i].waiting) {
+            a.say(i, status, kind, body, mut poller, now)
+            return
+        }
+    }
+}
+
+/// The answer to connection `conn` comes later; until then it does not count as idle.
+pub fn Api.wait(mut a: Api, conn: u64) {
+    for i in 0..a.conns.len_linear() {
+        if a.conns[i].id == conn {
+            a.conns[i].answered = true
+            a.conns[i].waiting = true
+        }
+    }
+}
+
+/// Sends what the socket takes: the answer, then the page file piece by piece from the binary.
+priv fn Api.write(mut a: Api, i: u64, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, Assets } {
+    loop {
+        if a.conns[i].tx.is_empty() && a.conns[i].asset is .Some(id) {
+            let piece: Vec<u8> = Vec.filled(API_CHUNK, 0u8)
+            let n = Assets.copy(id, a.conns[i].asset_at, mut piece.items.slice_mut(0, API_CHUNK))
+            if n <= 0 {
+                a.conns[i].asset = .None
+            } else {
+                a.conns[i].tx.push_bytes(piece.view_of()[0..std.num.min(n.to_u64(), API_CHUNK)])
+                a.conns[i].asset_at += n.to_u64()
+            }
+        }
+        if a.conns[i].tx.is_empty() {
+            a.conns[i].closing = a.conns[i].answered && !a.conns[i].waiting
+            break
+        }
+        let n = std.sys.Net.send_from(a.conns[i].fd, a.conns[i].tx, 0) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is std.sys.IoKind.WouldBlock) { a.conns[i].closing = true }
+                0
+            }
+        }
+        if n == 0 { break }
+        a.conns[i].tx.consume(n)
+        a.conns[i].seen = now
+    }
+    let interest = std.sys.Interest.of(.Readable)
+    if !a.conns[i].tx.is_empty() { interest = interest.with(.Writable) }
+    let _ = try std.sys.Poll.modify_fd(mut poller, a.conns[i].fd.borrow(), token(TOKEN_API + 1 + a.conns[i].slot), interest)
+}
+
+/// An event on a connection. A request for the server comes back; everything else is answered here.
+pub fn Api.event(mut a: Api, ev: std.sys.PollEvent, password: str, mut poller: std.sys.Poller, now: u64) -> Option<ApiRequest> needs { std.sys.Net, std.sys.Poll, Assets } {
+    for i in 0..a.conns.len_linear() {
+        if a.conns[i].slot + TOKEN_API + 1 == ev.token.raw {
+            if ev.writable { a.write(i, mut poller, now) }
+            if ev.readable || ev.hangup || ev.error { return a.read(i, password, mut poller, now) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn Api.read(mut a: Api, i: u64, password: str, mut poller: std.sys.Poller, now: u64) -> Option<ApiRequest> needs { std.sys.Net, std.sys.Poll, Assets } {
+    let rx = std.mem.take(mut a.conns[i].rx)
+    let before = rx.len()
+    let got = try std.sys.Net.recv_upto(a.conns[i].fd, mut rx, MAX_REQUEST + 1 - std.num.min(before, MAX_REQUEST))
+    match got {
+        // The client is gone, also one that waits for a late answer.
+        .Ok(n) => { if n == 0 { a.conns[i].closing = true } }
+        .Err(e) => { if !(e.kind is std.sys.IoKind.WouldBlock) { a.conns[i].closing = true } }
+    }
+    if a.conns[i].answered || a.conns[i].closing {
+        rx.clear()
+        a.conns[i].rx = move rx
+        return .None
+    }
+    let scan = a.conns[i].scan
+    let step = http.next_head(rx.view_of(), mut scan, http.ConnLimits { max_head: 8192, max_headers: 64 })
+    a.conns[i].scan = scan
+    let request: Option<ApiRequest> = .None
+    match step {
+        .More => { if rx.len() > MAX_REQUEST { a.say(i, 413, PLAIN, "The request is too large.", mut poller, now) } }
+        .Refused { status, .. } => a.say(i, status, PLAIN, "hemux does not understand this request.", mut poller, now)
+        .Whole { head, end } => {
+            if head.chunked || head.content_length > MAX_REQUEST || end + head.content_length > MAX_REQUEST {
+                a.say(i, 413, PLAIN, "The request is too large: at most 72 KB.", mut poller, now)
+            } else if rx.len() >= end + head.content_length {
+                request = a.request(i, rx.view_of(), head, end, password, mut poller, now)
+            }
+        }
+    }
+    a.conns[i].rx = move rx
+    request
+}
+
+/// Whether the `Host` header is an IP address or localhost, with or without a port.
+priv fn host_is_address(rx: [u8], head: http.RequestHead) -> bool {
+    let .Ok(span) = try http.header(rx, head, "host") else { return false }
+    let .Ok(host) = try std.text.from_utf8_slice(rx[span.off..span.off + span.len]) else { return false }
+    host == "localhost" || host.starts_with("localhost:") || (try std.sys.SocketAddr.parse(host)) is .Ok(_) || (try std.sys.SocketAddr.parse("$host:80")) is .Ok(_)
+}
+
+priv fn Api.request(mut a: Api, i: u64, rx: [u8], head: http.RequestHead, end: u64, password: str, mut poller: std.sys.Poller, now: u64) -> Option<ApiRequest> needs { std.sys.Net, std.sys.Poll, Assets } {
+    // Without a password a web page could reach this dashboard under a name of its own that it points here.
+    if password.is_empty() && !host_is_address(rx, head) {
+        a.say(i, 403, PLAIN, "Open the dashboard by its IP address, or set a password for it.", mut poller, now)
+        return .None
+    }
+    let path = http.path(rx, head)
+    let post = head.method is .Post
+    let body = rx[end..end + head.content_length]
+    if head.method is .Get && asset_at(path) is .Some(asset) {
+        let size = Assets.size(asset.id)
+        if size <= 0 {
+            a.say(i, 404, PLAIN, "This hemux was built without its page.", mut poller, now)
+            return .None
+        }
+        a.conns[i].head(200, asset.content_type, size.to_u64(), "Content-Encoding: gzip\r\nContent-Security-Policy: $ASSET_CSP\r\n")
+        a.conns[i].asset = .Some(asset.id)
+        a.write(i, mut poller, now)
+        return .None
+    }
+    if post && path == "/login" {
+        a.login(i, body, password, mut poller, now)
+        return .None
+    }
+    let sent = match try http.header(rx, head, "authorization") {
+        .Ok(span) => rx[span.off..span.off + span.len],
+        .Err(_) => rx[0..0],
+    }
+    if a.token.is_empty() || !std.crypto.ct_eq(sent, std.bytes.of_str(a.token)) {
+        a.say(i, 401, PLAIN, "Log in first.", mut poller, now)
+        return .None
+    }
+    let text = std.text.from_utf8_slice(body) catch { _ => {
+        a.say(i, 400, PLAIN, "The request is not UTF-8 text.", mut poller, now)
+        return .None
+    } }
+    if !post && !(head.method is .Get) {
+        a.say(i, 404, PLAIN, "hemux has no such page.", mut poller, now)
+        return .None
+    }
+    .Some(ApiRequest { conn: a.conns[i].id, post, path, query: http.query_text(rx, head), body: text })
+}
+
+/// The password for the token. After 5 wrong tries in a minute an address waits a minute.
+priv fn Api.login(mut a: Api, i: u64, body: [u8], password: str, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, Assets } {
+    let ip = a.conns[i].ip
+    a.tries.retain { t => now - t.at < TRY_NS }
+    let known = a.tries.find_index { t => t.ip == ip }
+    // A full table refuses new addresses before the password is looked at: many addresses give no more tries.
+    let refused = match known { .Some(k) => a.tries[k].count >= MAX_TRIES, .None => a.tries.len() >= 64 }
+    if refused {
+        a.say(i, 429, PLAIN, "Too many tries. Wait a minute.", mut poller, now)
+        return
+    }
+    if !a.token.is_empty() && std.crypto.ct_eq(body, std.bytes.of_str(password)) {
+        let token = a.token.clone()
+        a.say(i, 200, PLAIN, std.bytes.of_str(token), mut poller, now)
+        return
+    }
+    match known {
+        .Some(k) => {
+            a.tries[k].count += 1
+            a.tries[k].at = now
+        }
+        .None => a.tries.push(Tries { ip, count: 1, at: now })
+    }
+    a.say(i, 401, PLAIN, "Wrong password.", mut poller, now)
+}
+
+/// Closes connections that are done, broken or idle for 10 s, and listens again when there is room.
+pub fn Api.reap(mut a: Api, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < a.conns.len_linear() {
+        if !a.conns[i].closing && (a.conns[i].waiting || now - a.conns[i].seen < API_IDLE_NS) {
+            i += 1
+            continue
+        }
+        let .Ok(c) = try a.conns.swap_remove(i) else { return }
+        let ApiConn { fd, .. } = move c
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+    }
+    if a.full && a.listener.len_linear() == 1 && a.conns.len_linear() < MAX_CONNS {
+        a.full = false
+        let _ = try std.sys.Poll.register_fd(mut poller, a.listener[0].borrow(), token(TOKEN_API), std.sys.Interest.of(.Readable))
+    }
+}
+
+/// When `reap` has work: now for a finished connection, else the first idle limit.
+pub fn Api.timer(a: Api, now: u64) -> u64 {
+    let next = std.u64.MAX
+    for i in 0..a.conns.len_linear() {
+        if a.conns[i].closing { return now }
+        if !a.conns[i].waiting { next = std.num.min(next, a.conns[i].seen + API_IDLE_NS) }
+    }
+    next
+}

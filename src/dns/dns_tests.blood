@@ -1,0 +1,190 @@
+namespace hemux
+
+// example.COM A, id 0x1234, RD, with an OPT record: UDP size 4096, DO set.
+priv const QUERY: [u8; 40] = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01\x07example\x03COM\x00\x00\x01\x00\x01\x00\x00\x29\x10\x00\x00\x00\x80\x00\x00\x00"
+
+/// An upstream answer to `key`: one A record with `ttl`, then an OPT record.
+priv fn answer(key: [u8], ttl: u32, rdata_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x00\x00\x81\xa0\x00\x01\x00\x01\x00\x00\x00\x01")
+    out.push_bytes(key[0..key.len() - 1])
+    out.push_bytes(b"\xc0\x0c\x00\x01\x00\x01")
+    out.push_u32_be(ttl)
+    out.push_u16_be(rdata_len.to_u16())
+    for _ in 0..rdata_len { out.push_byte(7) }
+    out.push_bytes(b"\x00\x00\x29\x10\x00\x00\x00\x00\x00\x00\x00")
+    out
+}
+
+test "parse_query reads the question, the case and EDNS, and refuses bad packets" {
+    let q = parse_query(QUERY)?
+    assert q.id == 0x1234 && q.qtype == TYPE_A && q.qclass == 1
+    assert q.edns && q.dnssec_ok && q.udp_max == UDP_MAX
+    assert q.name().eq(b"\x07example\x03com\x00")
+    assert q.question.view_of().eq(QUERY[12..29])
+    assert q.key[q.key.len() - 1] == 1
+    assert (try parse_query(QUERY[0..28])) is .Err(_)
+    // A compression pointer loop in the question.
+    assert (try parse_query(b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\xc0\x0c\x00\x01\x00\x01")) is .Err(_)
+    // An OPT record that claims more rdata than the packet has.
+    let cut: Vec<u8> = QUERY.to_vec()
+    cut[39] = 9
+    assert (try parse_query(cut)) is .Err(_)
+    // Two OPT records (RFC 6891, 6.1.1).
+    let twice: Vec<u8> = QUERY.to_vec()
+    twice[11] = 2
+    twice.push_bytes(QUERY[29..])
+    assert (try parse_query(twice)) is .Err(_)
+}
+
+test "a query without OPT gets 512 bytes and no OPT back" {
+    let no_opt: Vec<u8> = QUERY[0..29].to_vec()
+    no_opt[11] = 0
+    let q = parse_query(no_opt)?
+    assert !q.edns && q.udp_max == 512
+    let out = std.bytes.Bytes.new()
+    reply(answer(q.key, 300, 4), q, 0, q.udp_max, mut out)
+    assert out.len() == 12 + 17 + 16 && out.byte(11) == 0
+    // The client's id and the case of its question come back.
+    assert out.view_of()[0..2].eq(b"\x12\x34") && out.view_of()[12..29].eq(QUERY[12..29])
+}
+
+test "reply sets the remaining TTL and sets TC when the answer does not fit" {
+    let q = parse_query(QUERY)?
+    let out = std.bytes.Bytes.new()
+    reply(answer(q.key, 300, 4), q, 200, q.udp_max, mut out)
+    assert out.view_of()[35..39].eq(b"\x00\x00\x00\xc8")
+    reply(answer(q.key, 300, 4), q, 1, q.udp_max, mut out)
+    assert out.view_of()[35..39].eq(b"\x00\x00\x00\x01")
+    reply(answer(q.key, 300, 2000), q, 0, q.udp_max, mut out)
+    assert (out.byte(2) & 0x02) != 0 && out.byte(7) == 0 && out.len() == 12 + 17 + 11
+    // TCP has no limit.
+    reply(answer(q.key, 300, 2000), q, 0, 65_535, mut out)
+    assert (out.byte(2) & 0x02) == 0 && out.len() > 2000
+}
+
+test "scan refuses a record that runs past the packet" {
+    let q = parse_query(QUERY)?
+    let bad = answer(q.key, 300, 4)
+    bad.truncate(bad.len() - 13)
+    assert (try scan(mut bad, 0)) is .Err(_)
+    assert !answers_key(answer(q.key, 300, 4), b"\x03foo\x00\x00\x01\x00\x01\x00")
+    assert answers_key(answer(q.key, 300, 4), q.key)
+}
+
+test "the cache serves fresh, near-expiry and stale answers, then forgets" {
+    provide { std.sys.Host } {
+        let q = parse_query(QUERY)?
+        let wire = answer(q.key, 100, 4)
+        let cache = Cache.new(2, 0)?
+        let s: u64 = 1_000_000_000
+        let found = scan(mut wire, 0)?
+        cache.put(q.key, wire, found, 5 * s)
+        let .Some(hit) = cache.find(q.key, 35 * s) else { fail std.NotFound {} }
+        assert hit.ttl == 70 && hit.fresh == .Fresh
+        // Stored by a thread whose clock was read a moment later than the asker's.
+        assert (cache.find(q.key, 4 * s) ?? hit).ttl == 100
+        assert (cache.find(q.key, 96 * s) ?? hit).fresh == .Near
+        // An expired answer is served only with `serve_stale`.
+        assert cache.find(q.key, 200 * s) is .None
+        cache.set_serve_stale(true)
+        let stale = cache.find(q.key, 200 * s) ?? hit
+        assert stale.fresh == .Stale && stale.ttl == 1
+        assert cache.find(q.key, 3800 * s) is .None
+        // At most `max` entries.
+        cache.put(b"\x01a\x00\x00\x01\x00\x01\x00", wire, found, 5 * s)
+        cache.put(b"\x01b\x00\x00\x01\x00\x01\x00", wire, found, 5 * s)
+        assert cache.map.len() == 2
+        // 0 turns it off.
+        let off = Cache.new(0, 0)?
+        off.put(q.key, wire, found, 5 * s)
+        assert off.map.len() == 0
+        // Full: the last used one stays (10 samples of 4 entries, seeded).
+        let few = Cache.new(4, 0)?
+        for i in 0..4u8 { few.put([1, 'a' + i, 0, 0, 1, 0, 1, 0], wire, found, 5000 * s) }
+        for i in 0..3u64 { few.hit(i, (5010 + i) * s) }
+        few.put([1, 'x', 0, 0, 1, 0, 1, 0], wire, found, 5020 * s)
+        assert few.map.len() == 4 && few.find([1, 'x', 0, 0, 1, 0, 1, 0], 5021 * s) is .Some(_)
+        assert few.find([1, 'c', 0, 0, 1, 0, 1, 0], 5021 * s) is .Some(_)
+        // An expired one goes before one that was used long ago.
+        few.put([1, 'y', 0, 0, 1, 0, 1, 0], wire, found, 5200 * s)
+        let .Some(y) = few.find([1, 'y', 0, 0, 1, 0, 1, 0], 5201 * s) else { fail std.NotFound {} }
+        for i in 0..4u64 { if i != y.index { few.hit(i, 5201 * s) } }
+        few.put([1, 'z', 0, 0, 1, 0, 1, 0], wire, found, 5202 * s)
+        assert few.find([1, 'y', 0, 0, 1, 0, 1, 0], 5202 * s) is .Some(_)
+    }
+}
+
+test "an OPT record outside the additional section is refused" {
+    let q = parse_query(QUERY)?
+    // The OPT record is counted as the second answer and nothing is additional.
+    let bad = answer(q.key, 300, 4)
+    bad.set(7, 2)
+    bad.set(11, 0)
+    assert (try scan(mut bad, 0)) is .Err(_)
+    let out = std.bytes.Bytes.new()
+    reply(bad, q, 0, q.udp_max, mut out)
+    assert (out.byte(3) & 0x0F) == 2
+}
+
+test "the cache keeps a good answer over a failure, drops TTL 0 and never serves a checked answer stale" {
+    provide { std.sys.Host } {
+        let q = parse_query(QUERY)?
+        let s: u64 = 1_000_000_000
+        let cache = Cache.new(4, 60)?
+        cache.set_serve_stale(true)
+        let good = answer(q.key, 100, 4)
+        let found = scan(mut good, 0)?
+        cache.put(q.key, good, found, 0)
+        // A failed refresh of the stale entry leaves it there.
+        let failed = answer(q.key, 100, 4)
+        failed.set(3, 0xa2)
+        let failure = scan(mut failed, 0)?
+        cache.put(q.key, failed, failure, 200 * s)
+        let .Some(hit) = cache.find(q.key, 200 * s) else { fail std.NotFound {} }
+        assert hit.fresh == .Stale && (cache.map.values_view()[hit.index].wire.byte(3) & 0x0F) == 0
+        // TTL 0 is not raised to min_ttl.
+        let zero = answer(q.key, 0, 4)
+        let none = scan(mut zero, 0)?
+        cache.put(q.key, zero, none, 201 * s)
+        assert cache.find(q.key, 201 * s) is .None
+        // Signatures that hold for 30 s: min_ttl 60 does not stretch that, and there is no stale time.
+        cache.put_checked(q.key, good, found, 300 * s, 30)
+        assert (cache.find(q.key, 310 * s) ?? hit).ttl == 20
+        assert cache.find(q.key, 331 * s) is .None
+        // A cached reply lowers a TTL and never raises one.
+        let two = answer(q.key, 300, 4)
+        assert scan(mut two, 500)?.min_ttl == 300 && scan(mut two, 100)?.min_ttl == 300 && scan(mut two, 0)?.min_ttl == 100
+    }
+}
+
+test "the cache is in parts by key that together hold max_entries" {
+    provide { std.sys.Host } {
+        // A small cache is one part, so it fills to the last place.
+        let small = Caches.new(100, 0)?
+        assert small.parts.len_linear() == 1
+        small.release()
+        let q = parse_query(QUERY)?
+        let wire = answer(q.key, 100, 4)
+        let found = scan(mut wire, 0)?
+        let caches = Caches.new(1000, 0)?
+        let n = caches.parts.len_linear()
+        assert n == 8
+        let used = [0u64; 16]
+        for i in 0..4000u64 {
+            // Keys as long as a name can be, and different from the first byte on.
+            let key: Vec<u8> = [(i % 251).to_u8(), (i / 251).to_u8(), 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255]
+            for _ in 0..240u64 { key.push(255) }
+            let part = caches.part(key)
+            assert part < n && part == caches.part(key)
+            used[part] += 1
+            caches.parts[part].with_mutex { c => c.put(key, wire, found, 5) }
+        }
+        // Every part gets its share, and all together never hold more than the limit.
+        for i in 0..n { assert used[i] > 4000 / n / 2 }
+        let held: u64 = 0
+        caches.each { c => held += c.map.len() }
+        assert held == 1000
+        caches.release()
+    }
+}

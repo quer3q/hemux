@@ -1,0 +1,223 @@
+namespace hemux
+
+priv const MAX_TCP: u64 = 64
+priv const MAX_TCP_QUERY: u64 = 2048
+/// A client that does not read is closed when more than this waits for it.
+/// Checked before an answer is queued, so one large answer still fits on top.
+priv const MAX_TCP_UNSENT: u64 = 16_384
+priv const TCP_IDLE_NS: u64 = 10_000 * MS
+
+/// Where an answer goes: a UDP address, or the TCP client with this id.
+@derive(Copy)
+enum Peer {
+    Udp(std.sys.SocketAddr),
+    Tcp(u64),
+    /// The list download, which looks up its host here.
+    Lists,
+}
+
+linear struct TcpClient {
+    fd: std.os.Fd,
+    id: u64,
+    /// For the device rules and the statistics; `.None` when the system does not say.
+    ip: Option<std.sys.IpAddr>,
+    rx: std.bytes.Bytes,
+    tx: std.bytes.Bytes,
+    seen: u64,
+    /// Questions that still wait for their answer; the client is not idle while there are any.
+    open: u64,
+    closing: bool,
+    /// The poller watches for room to write.
+    writing: bool,
+}
+
+fn TcpClient.close(move c: TcpClient) needs { std.sys.Net } {
+    let TcpClient { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Server.send(mut s: Server, peer: Peer, wire: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match peer {
+        .Udp(addr) => { let _ = try std.sys.Net.send_to(s.udp, addr, wire) }
+        .Lists => {
+            s.lists.resolved(wire)
+            s.lists_woke = true
+        }
+        .Tcp(id) => {
+            for i in 0..s.clients.len_linear() {
+                if s.clients[i].id == id {
+                    if s.clients[i].tx.len() > MAX_TCP_UNSENT {
+                        s.clients[i].closing = true
+                        return
+                    }
+                    s.clients[i].tx.push_u16_be(wire.len().to_u16())
+                    s.clients[i].tx.push_bytes(wire)
+                    s.client_write(i)
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// The address behind `peer`, when it is known.
+fn Server.client_ip(s: Server, peer: Peer) -> Option<std.sys.IpAddr> {
+    match peer {
+        .Udp(addr) => .Some(addr.ip()),
+        .Tcp(id) => {
+            for i in 0..s.clients.len_linear() {
+                if s.clients[i].id == id { return s.clients[i].ip }
+            }
+            .None
+        }
+        .Lists => .None,
+    }
+}
+
+/// `client_ip` for the rules: not looked up while no device could match.
+fn Server.asker(s: Server, peer: Peer) -> Option<std.sys.IpAddr> {
+    if s.cfg.devices.is_empty() { .None } else { s.client_ip(peer) }
+}
+
+/// A question of a TCP client waits for an upstream (`more`) or got its answer: counted once each.
+fn Server.client_open(mut s: Server, peer: Peer, more: bool) needs { std.sys.Clock } {
+    let .Tcp(id) = peer else { return }
+    for i in 0..s.clients.len_linear() {
+        if s.clients[i].id != id { continue }
+        if more {
+            s.clients[i].open += 1
+        } else if s.clients[i].open > 0 {
+            s.clients[i].open -= 1
+            if s.clients[i].open == 0 { s.clients[i].seen = std.sys.Clock.now() }
+        }
+    }
+}
+
+/// Writes what fits; the rest waits for a writable event.
+priv fn Server.client_write(mut s: Server, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let unsent = s.clients[i].tx.len()
+    if unsent == 0 { return }
+    let n = std.sys.Net.send_from(s.clients[i].fd, s.clients[i].tx, 0) catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is std.sys.IoKind.WouldBlock) { s.clients[i].closing = true }
+            0
+        }
+    }
+    s.clients[i].tx.consume(n)
+    let more = n < unsent
+    if more == s.clients[i].writing { return }
+    s.clients[i].writing = more
+    let interest = std.sys.Interest.of(.Readable)
+    if more { interest = interest.with(.Writable) }
+    let t = token(TOKEN_CLIENT + s.clients[i].id)
+    // Without the event the rest would never be written.
+    if (try std.sys.Poll.modify_fd(mut s.io.poller, s.clients[i].fd.borrow(), t, interest)) is .Err(_) { s.clients[i].closing = true }
+}
+
+fn Server.accept(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    // Not until the queue is empty: a stream of connections must not hold the loop.
+    for _ in 0..MAX_BATCH {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(s.tcp) else { return }
+        // shortcut: std gives the peer address of a TCP client only for IPv4, so one on an IPv6 listener is not checked; add a getpeername for IPv6 when hemux listens on a public IPv6 address
+        let peer = try std.os.peer_addr(fd)
+        if s.cfg.bind.is_v4() && !(peer is .Ok(bits) && client_allowed(.V4(std.sys.Ipv4Addr.from_bits(bits)))) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let id = s.next_client
+        let registered = try std.sys.Poll.register_fd(mut s.io.poller, fd.borrow(), token(TOKEN_CLIENT + id), std.sys.Interest.of(.Readable))
+        if s.clients.len_linear() >= MAX_TCP || registered is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        s.next_client += 1
+        let ip: Option<std.sys.IpAddr> = if peer is .Ok(bits) { .Some(.V4(std.sys.Ipv4Addr.from_bits(bits))) } else { .None }
+        s.clients.push_linear(TcpClient { fd: move fd, id, ip, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), seen: now, open: 0, closing: false, writing: false })
+    }
+}
+
+/// An event on the socket of a TCP client.
+fn Server.client_event(mut s: Server, ev: std.sys.PollEvent, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for i in 0..s.clients.len_linear() {
+        if s.clients[i].id == ev.token.raw - TOKEN_CLIENT {
+            if ev.writable { s.client_write(i) }
+            if ev.readable || ev.hangup || ev.error { s.client_read(i, now) }
+            return
+        }
+    }
+}
+
+/// Reads length-framed queries. A frame may come in pieces and several may come at once.
+priv fn Server.client_read(mut s: Server, i: u64, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let id = s.clients[i].id
+    let rx = std.mem.take(mut s.clients[i].rx)
+    let got = try std.sys.Net.recv_upto(s.clients[i].fd, mut rx, 4096)
+    match got {
+        // shortcut: a client that closes its sending side loses pending answers, keep the socket until they are written if such clients show up
+        .Ok(n) => { if n == 0 { s.clients[i].closing = true } }
+        .Err(e) => { if !(e.kind is std.sys.IoKind.WouldBlock) { s.clients[i].closing = true } }
+    }
+    let at: u64 = 0
+    while rx.len() - at >= 2 {
+        let len = (rx.byte(at).to_u64() << 8) | rx.byte(at + 1).to_u64()
+        if len > MAX_TCP_QUERY {
+            s.clients[i].closing = true
+            break
+        }
+        if rx.len() - at - 2 < len { break }
+        if s.admit(now) { s.handle(rx.view_of()[at + 2..at + 2 + len], .Tcp(id), now) }
+        at += 2 + len
+    }
+    rx.consume(at)
+    // Single bytes do not keep one of the places.
+    if at > 0 { s.clients[i].seen = now }
+    s.clients[i].rx = move rx
+}
+
+/// Reads up to a batch from the DNS socket `raw`, the first or an extra one. True: the batch was full.
+fn Server.udp_read(mut s: Server, raw: i32, now: u64) -> bool needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let rx = std.mem.take(mut s.pkt)
+    let fd = std.os.from_raw(raw)
+    let seen: u64 = 0
+    for _ in 0..MAX_BATCH {
+        rx.clear()
+        let info = std.sys.Net.recv_from(fd, mut rx, 2048) catch { _ => break }
+        seen += 1
+        if !client_allowed(info.addr.ip()) || !s.admit(now) { continue }
+        s.handle(rx.view_of()[0..info.len], .Udp(info.addr), now)
+    }
+    // `raw` belongs to `s.udp` or `s.socks`.
+    let _ = std.os.into_raw(move fd)
+    s.pkt = move rx
+    seen == MAX_BATCH
+}
+
+fn Server.handle(mut s: Server, pkt: [u8], peer: Peer, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let out = std.mem.take(mut s.out)
+    if s.answer(pkt, peer, now, mut out) { s.send(peer, out) }
+    s.out = move out
+}
+
+/// Closes clients that are broken, or idle with no question open.
+fn Server.reap_clients(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < s.clients.len_linear() {
+        if !s.clients[i].closing && (s.clients[i].open > 0 || now.saturating_sub(s.clients[i].seen) < TCP_IDLE_NS) {
+            i += 1
+            continue
+        }
+        let .Ok(c) = try s.clients.swap_remove(i) else { return }
+        let _ = try std.sys.Poll.deregister_fd(mut s.io.poller, c.fd.borrow())
+        c.close()
+    }
+}
+
+/// When the first idle client is closed, `std.u64.MAX` without clients.
+fn Server.client_timer(s: Server) -> u64 {
+    let next = std.u64.MAX
+    for i in 0..s.clients.len_linear() {
+        if s.clients[i].closing { return 0 }
+        if s.clients[i].open == 0 { next = std.num.min(next, s.clients[i].seen + TCP_IDLE_NS) }
+    }
+    next
+}

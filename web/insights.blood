@@ -1,0 +1,621 @@
+namespace web
+
+// The Insights page: the pictures of the network and a table for each.
+
+priv fn pic_names() -> Vec<str> { ["traffic|Traffic map", "heat|Heat map", "flow|Flow", "times|Answer times", "memory|Memory"] }
+
+pub fn App.view_insights(a: App) -> str {
+    let h = "<h1 class=\"sr\">Insights</h1>"
+    let q: u64 = 0
+    if a.info is .Some(i) { q = i.log_seq + i.cache_len }
+    // Nothing was ever counted.
+    if q == 0 && a.pic == "traffic" {
+        h.push(blank("Nothing to draw yet", "The pictures fill up with the first queries.", ""))
+        return h
+    }
+    let label = ""
+    h.push("<div class=\"tabs\" role=\"tablist\" aria-label=\"Pictures\">")
+    for p in pic_names() {
+        let s = p.split("|")
+        let on = a.pic == s[0]
+        if on { label = s[1].clone() }
+        h.push("<a role=\"tab\" href=\"#insights/${s[0]}\" aria-selected=\"$on\">${s[1]}</a>")
+    }
+    h.push("</div>")
+    let tools = if a.as_table { "" } else {
+        match a.pic {
+            "heat" => seg("heat-of", if a.heat_blocked { "b" } else { "q" }, ["q|All", "b|Blocked"], "Count"),
+            "traffic" => seg("traffic-of", a.traffic_of, ["all|All", "pass|Passed", "stop|Blocked"], "Show"),
+            _ => "",
+        }
+    }
+    let switch_btn = btn(if a.as_table { "Show as picture" } else { "Show as table" }, "as-table", "", "quiet", if a.as_table { "image" } else { "table" }, "")
+    let body = match a.pic {
+        "traffic" => if a.as_table { a.traffic_table() } else { a.traffic_map() },
+        "flow" => a.flow_view(),
+        "times" => a.times_view(),
+        "memory" => a.memory_view(),
+        _ => a.heat_view(),
+    }
+    h.push("<section class=\"panel picture p-${a.pic}\" aria-label=\"$label\"><div class=\"panel-head\"><div class=\"tools\">$tools$switch_btn</div>${if a.pic == "memory" { "" } else { a.span_pick(a.pic, label) }}</div>$body</section>")
+    h
+}
+
+/// Shade 0 to 8 by the square root of `v` over `m`.
+priv fn level(v: u64, m: u64) -> u64 {
+    if v == 0 { return 0 }
+    let k: u64 = 1
+    while k < 9 && v * 81 > m * k * k { k += 1 }
+    k - 1
+}
+
+/// A heat map: a clock face laid flat. `q` and `b` are row by row, -1 where there is nothing.
+struct Grid {
+    rows: Vec<str>,
+    cols: Vec<str>,
+    q: Vec<i64>,
+    b: Vec<i64>,
+    tips: Vec<str>,
+}
+
+/// The week: a row per day, the oldest first, a column per hour, from the table `heat`.
+priv fn App.week_grid(a: App, started: u64) -> Grid {
+    let g = Grid { rows: [], cols: [], q: Vec.filled(7 * 24, -1i64), b: Vec.filled(7 * 24, -1i64), tips: [] }
+    let today = local(a.data_now, a.tz) / 86_400_000
+    for d in 0..7u64 {
+        let name = day_name((today - 6 + d) * 86_400_000)
+        for h in 0..24u64 { g.tips.push("$name, ${two(h)}:00") }
+        g.rows.push(move name)
+    }
+    for h in 0..24u64 { g.cols.push(if h % 3 == 0 { "${two(h)}:00" } else { "" }) }
+    let now_q = a.data_now / 900_000
+    let n = a.heat.len() / 4
+    for i in 0..n {
+        let quarter = now_q - (n - 1 - i)
+        if quarter < started / 900_000 { continue }
+        let t = local(quarter * 900_000, a.tz)
+        let day = t / 86_400_000
+        if day + 6 < today || day > today { continue }
+        let at = (day + 6 - today) * 24 + t % 86_400_000 / 3_600_000
+        let own = if a.show_local() { 0 } else { a.heat[i * 4 + 3] }
+        g.q[at] = std.num.max(g.q[at], 0) + a.heat[i * 4].saturating_sub(own).to_i64()
+        g.b[at] = std.num.max(g.b[at], 0) + a.heat[i * 4 + 1].to_i64()
+    }
+    g
+}
+
+/// A shorter span: its slots in groups of a round time, a column per group.
+priv fn App.span_grid(a: App, s: u64, started: u64) -> Grid {
+    let per: u64 = match s { 1 => 6, 2 => 5, _ => 4 }
+    let step = span_step(s)
+    let now = a.spans[s].count_at
+    let n = a.spans[s].count.len()
+    let groups: Vec<u64> = []
+    let col: Vec<u64> = []
+    let row: Vec<u64> = []
+    for i in 0..n {
+        let t = local(slot_at(s, i, now), a.tz)
+        let from = t - t % (per * step)
+        if groups.len() == 0 || groups[groups.len() - 1] != from { groups.push(from) }
+        col.push(groups.len() - 1)
+        row.push((t - from) / step)
+    }
+    let w = groups.len()
+    let g = Grid { rows: [], cols: [], q: Vec.filled(per * w, -1i64), b: Vec.filled(per * w, -1i64), tips: Vec.filled(per * w, "") }
+    for r in 0..per { g.rows.push(if s == 3 { "+${r * 15} min" } else if s == 2 { "+$r min" } else { "+${r * 10} s" }) }
+    for c in 0..w {
+        let t = groups[c]
+        let minute = t / 60_000 % 60
+        g.cols.push(if s == 3 { if t / 3_600_000 % 3 == 0 { hm(t) } else { "" } } else if s == 2 { hm(t) } else { if minute % 3 == 0 { hm(t) } else { "" } })
+    }
+    for i in 0..n {
+        let start = slot_at(s, i, now)
+        if start + step <= started { continue }
+        let at = row[i] * w + col[i]
+        let own = if !a.show_local() { a.spans[s].count[i].own } else { 0 }
+        g.q[at] = a.spans[s].count[i].q.saturating_sub(own).to_i64()
+        g.b[at] = a.spans[s].count[i].b.to_i64()
+        g.tips[at] = when(local(start, a.tz), s)
+    }
+    g
+}
+
+priv fn App.heat_view(a: App) -> str {
+    let s = a.span_of("heat")
+    let started: u64 = 0
+    if a.info is .Some(i) { started = i.started }
+    let grid = if s == 4 { a.week_grid(started) } else { a.span_grid(s, started) }
+    let h = grid.rows.len()
+    let w = grid.cols.len()
+    if w == 0 { return blank("Nothing in this time", "Pick a longer time span.", "") }
+    if a.as_table {
+        // Newest first: a week is read row by row, a shorter span column by column.
+        let rows: Vec<Vec<str>> = []
+        for k in 0..h * w {
+            let n = h * w - 1 - k
+            let at = if s == 4 { n } else { n % h * w + n / h }
+            if grid.q[at] < 0 { continue }
+            rows.push([grid.tips[at].clone(), n0(grid.q[at].to_u64()), n0(grid.b[at].to_u64())])
+        }
+        return table(["From", "Queries", "Blocked"], rows)
+    }
+    let max: i64 = 1
+    for i in 0..h * w { max = std.num.max(max, if a.heat_blocked { grid.b[i] } else { grid.q[i] }) }
+    let stop = if a.heat_blocked { "stop" } else { "" }
+    let word = if a.heat_blocked { "blocked" } else { "queries" }
+    let tall = a.narrow()
+    let cw = if tall { 308.0 / h.to_f64() } else { 934.0 / w.to_f64() }
+    let ch = if !tall { 350.0 / h.to_f64() } else if w > 16 { 24.0 } else { 34.0 }
+    let g = ""
+    for r in 0..h {
+        for c in 0..w {
+            let at = r * w + c
+            let v = if a.heat_blocked { grid.b[at] } else { grid.q[at] }
+            let lvl = if v < 0 { "none" } else { "l${level(v.to_u64(), max.to_u64())}" }
+            let tip = if v < 0 { "" } else { "data-tip=\"${grid.tips[at]}|${n0(v.to_u64())} $word\"" }
+            let x = if tall { 52.0 + r.to_f64() * cw } else { 66.0 + c.to_f64() * cw }
+            let y = if tall { 20.0 + c.to_f64() * ch } else { r.to_f64() * ch }
+            let wave = std.num.min(19, if tall { c } else { c * 14 / w + r })
+            g.push("<rect class=\"cell $stop $lvl w$wave\" x=\"${f1(x)}\" y=\"${f1(y)}\" width=\"${f1(cw - 3.0)}\" height=\"${f1(ch - (if tall { 3.0 } else { 4.0 }))}\" rx=\"5\" $tip/>")
+        }
+    }
+    for r in 0..h {
+        // A phone has no room for the day of the month.
+        let name = if tall && s == 4 { grid.rows[r][0..3].clone() } else { grid.rows[r].clone() }
+        let at = if tall { "x=\"${f1(52.0 + (r.to_f64() + 0.5) * cw)}\" y=\"12\" text-anchor=\"middle\"" } else { "x=\"0\" y=\"${f1(r.to_f64() * ch + ch / 2.0 + 3.0)}\"" }
+        g.push("<text class=\"ax\" $at>$name</text>")
+    }
+    for c in 0..w {
+        if grid.cols[c] == "" { continue }
+        let at = if tall { "x=\"0\" y=\"${f1(20.0 + c.to_f64() * ch + ch / 2.0 + 3.0)}\"" } else { "x=\"${f1(66.0 + c.to_f64() * cw)}\" y=\"366\"" }
+        g.push("<text class=\"ax\" $at>${grid.cols[c]}</text>")
+    }
+    let ramp = ""
+    for i in 0..9u64 { ramp.push("<rect class=\"cell $stop l$i\" x=\"${i * 12}\" width=\"11\" height=\"12\" rx=\"3\"/>") }
+    let note = if s == 4 { "hemux runs since ${day_name(local(started, a.tz))}, ${hm(local(started, a.tz))}." } else { "" }
+    let view = if tall { "0 0 360 ${f1(22.0 + w.to_f64() * ch)}" } else { "0 0 1000 372" }
+    "<svg class=\"pic\" viewBox=\"$view\" role=\"img\" aria-label=\"Queries, ${span_say(s)}\">$g</svg><div class=\"foot\"><p class=\"dim\">$note</p><div class=\"ramp dim\">fewer<svg viewBox=\"0 0 108 12\" aria-hidden=\"true\">$ramp</svg>more</div></div>"
+}
+
+struct Tile {
+    i: u64,
+    area: f64,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    w: f64 = 0.0,
+    h: f64 = 0.0,
+}
+
+/// How far from square the worst tile of a row along `side` would be.
+priv fn worst(side: f64, sum: f64, least: f64, most: f64) -> f64 {
+    std.f64.max(side * side * most / (sum * sum), sum * sum / (side * side * least))
+}
+
+/// Squarified treemap of `tiles`, largest first, whose areas add up to the box.
+priv fn squarify(mut tiles: Vec<Tile>, w: f64, h: f64) {
+    let x = 0.0
+    let y = 0.0
+    let w = w
+    let h = h
+    let from: u64 = 0
+    while from < tiles.len() {
+        let side = std.f64.min(w, h)
+        let sum = tiles[from].area
+        let to = from + 1
+        while to < tiles.len() && worst(side, sum + tiles[to].area, tiles[to].area, tiles[from].area) <= worst(side, sum, tiles[to - 1].area, tiles[from].area) {
+            sum += tiles[to].area
+            to += 1
+        }
+        let thick = sum / side
+        let o = 0.0
+        for i in from..to {
+            let t = tiles.items.slice_mut(i, i + 1)
+            let len = t[0].area / thick
+            if w >= h {
+                t[0].x = x
+                t[0].y = y + o
+                t[0].w = thick
+                t[0].h = len
+            } else {
+                t[0].x = x + o
+                t[0].y = y
+                t[0].w = len
+                t[0].h = thick
+            }
+            o += len
+        }
+        if w >= h {
+            x += thick
+            w -= thick
+        } else {
+            y += thick
+            h -= thick
+        }
+        from = to
+    }
+}
+
+/// Indexes into the names that the traffic map shows, the most asked first.
+priv fn App.traffic_items(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.spans[a.span_of("traffic")].map.len() {
+        if a.hidden_name(a.spans[a.span_of("traffic")].map[i].name) || a.shown_count(a.spans[a.span_of("traffic")].map[i]) == 0 { continue }
+        if a.traffic_of == "all" || a.spans[a.span_of("traffic")].map[i].blocked == (a.traffic_of == "stop") { out.push(i) }
+    }
+    out.sort_by_key { i => std.u64.MAX - a.shown_count(a.spans[a.span_of("traffic")].map[i]) }
+    out
+}
+
+priv fn App.shown_name(a: App, i: u64) -> str {
+    if (a.spans[a.span_of("traffic")].map[i].flags & 1) != 0 { "…${a.spans[a.span_of("traffic")].map[i].name}" } else { a.spans[a.span_of("traffic")].map[i].name.clone() }
+}
+
+/// How much name `i` grew, when it is one of the four that grew the most.
+priv fn App.growth(a: App, i: u64) -> u64 {
+    let mine = a.grown.lookup(a.spans[a.span_of("traffic")].map[i].name) ?? 0
+    if mine == 0 { return 0 }
+    let above: u64 = 0
+    for k in 0..a.spans[a.span_of("traffic")].map.len() {
+        if (a.grown.lookup(a.spans[a.span_of("traffic")].map[k].name) ?? 0) > mine { above += 1 }
+    }
+    if above < 4 { mine } else { 0 }
+}
+
+priv fn App.traffic_map(a: App) -> str {
+    let order = a.traffic_items()
+    // Not answered yet.
+    if a.spans[a.span_of("traffic")].map_at == 0 { return "" }
+    if order.len() == 0 { return blank("Nothing in this time", "Pick a longer time span.", "") }
+    let tall = a.narrow()
+    let width = if tall { 360.0 } else { 1000.0 }
+    let height = if tall { 560.0 } else { 440.0 }
+    let sum = 0.0
+    for k in 0..order.len() { sum += a.shown_count(a.spans[a.span_of("traffic")].map[order[k]]).to_f64() }
+    let tiles: Vec<Tile> = []
+    for k in 0..order.len() {
+        tiles.push(Tile { i: order[k], area: a.shown_count(a.spans[a.span_of("traffic")].map[order[k]]).to_f64() * width * height / sum })
+    }
+    squarify(mut tiles, width, height)
+    let most = a.shown_count(a.spans[a.span_of("traffic")].map[order[0]])
+    // Up to 75rem the picture is shrunk, so its smallest text is set larger (style.css).
+    let least = if !tall && a.width <= 1200 { 16.0 } else { 12.0 }
+    let g = ""
+    for k in 0..tiles.len() {
+        let t = tiles.view_of()[k..k + 1]
+        let i = t[0].i
+        let name = a.shown_name(i)
+        let count = a.shown_count(a.spans[a.span_of("traffic")].map[i])
+        let len = std.num.max(name.len(), 8).to_f64()
+        let fs = std.f64.min(17.0, std.f64.max(least, t[0].w / len * 1.55))
+        let room = std.f64.max(3.0, (t[0].w - 20.0) / (fs * 0.56)).to_u64()
+        let fit = t[0].w > 58.0 && t[0].h > 26.0
+        let shade: u64 = if count * 10 > most * 6 { 3 } else if count * 10 > most * 3 { 2 } else { 1 }
+        let grown = a.growth(i)
+        let more = if grown > 0 { ", ${n0(grown)} more just now" } else { "" }
+        let word = if a.spans[a.span_of("traffic")].map[i].blocked { "blocked" } else { "queries" }
+        let stop = if a.spans[a.span_of("traffic")].map[i].blocked { "stop" } else { "" }
+        let gr = if grown > 0 { "grown" } else { "" }
+        g.push("<g class=\"tile $stop t$shade $gr w${std.num.min(19, k)}\" data-key=\"${esc(a.spans[a.span_of("traffic")].map[i].name)}\" tabindex=\"0\" role=\"link\" aria-label=\"${esc(name)}, ${n0(count)}\" data-act=\"find\" data-arg=\"${esc(a.spans[a.span_of("traffic")].map[i].name)}\" data-tip=\"${esc(name)}|${n0(count)} $word$more\"><rect x=\"${f1(t[0].x + 2.0)}\" y=\"${f1(t[0].y + 2.0)}\" width=\"${f1(std.f64.max(0.0, t[0].w - 4.0))}\" height=\"${f1(std.f64.max(0.0, t[0].h - 4.0))}\" rx=\"7\"/>")
+        if fit {
+            g.push("<text class=\"fs${(fs + 0.5).to_u64()}\" x=\"${f1(t[0].x + 12.0)}\" y=\"${f1(t[0].y + 9.0 + fs)}\">${esc(cut(name, room))}</text>")
+            if t[0].h > 46.0 && t[0].w > 7.0 * n0(count).len().to_f64() + 20.0 { g.push("<text class=\"t-num\" x=\"${f1(t[0].x + 12.0)}\" y=\"${f1(t[0].y + 27.0 + fs)}\">${n0(count)}</text>") }
+        }
+        g.push("</g>")
+    }
+    "<svg class=\"pic tiles\" viewBox=\"0 0 ${f1(width)} ${f1(height)}\" role=\"group\" aria-label=\"Names by number of queries\">$g</svg>${key(["c-pass|Passed", "c-stop|Blocked", "c-ring|Growing fastest"])}"
+}
+
+priv fn App.traffic_table(a: App) -> str {
+    let order = a.traffic_items()
+    let rows: Vec<Vec<str>> = []
+    for k in 0..order.len() {
+        let i = order[k]
+        rows.push([esc(a.shown_name(i)), n0(a.shown_count(a.spans[a.span_of("traffic")].map[i])), if a.spans[a.span_of("traffic")].map[i].blocked { "Blocked" } else { "Passed" }])
+    }
+    table(["Name", "Queries", "Result"], rows)
+}
+
+// ---- flow ----
+
+struct Node {
+    col: u64,
+    label: str,
+    v: u64 = 0,
+    cls: str = "",
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    m: f64 = 0.0,
+    h: f64 = 0.0,
+    o: f64 = 0.0,
+    i: f64 = 0.0,
+}
+
+struct Edge {
+    a: u64,
+    b: u64,
+    v: u64,
+    cls: str,
+}
+
+/// From the question to the answer. With devices the first column is the devices.
+priv fn App.flow_data(a: App) -> (Vec<Node>, Vec<Edge>) {
+    let s = a.span_of("flow")
+    let t = a.sums(s)
+    let total = Count { q: t.q, b: t.b, cached: t.cached, own: t.own }
+    let all = a.parts(total)
+    let src = a.lanes(s, if a.narrow() { 4 } else { 7 }, total)
+    let nodes: Vec<Node> = []
+    let edges: Vec<Edge> = []
+    let m = src.len()
+    for i in 0..m { nodes.push(Node { col: 0, label: src[i].name.clone(), v: src[i].q }) }
+    // Nodes m to m + 3: what hemux did.
+    let gates: Vec<str> = ["Upstream|", "Cached|cachen", "Local|same", "Blocked|stop"]
+    let links: Vec<str> = ["", "cachel", "same", "stop"]
+    for k in 0..4u64 {
+        let p = gates[k].split("|")
+        nodes.push(Node { col: 1, label: p[0].clone(), v: all[k], cls: p[1].clone() })
+        for i in 0..m { edges.push(Edge { a: i, b: m + k, v: src[i].v[k], cls: links[k].clone() }) }
+    }
+    let n = std.num.min(a.ups.len(), a.spans[s].sum.len())
+    let cached_nx: u64 = 0
+    if a.spans[s].sum.len() > 0 { cached_nx = std.num.min(a.spans[s].sum[0].cached_nx, all[1]) }
+    let answered = all[1] - cached_nx
+    let nx = cached_nx
+    // The two ends come after the upstreams.
+    let ok = m + 4 + n
+    for i in 0..n {
+        let answers = a.spans[s].sum[i].answers
+        let none = std.num.min(a.spans[s].sum[i].nx, answers)
+        // Other errors end at their upstream.
+        let good = answers - none - std.num.min(a.spans[s].sum[i].bad, answers - none)
+        answered += good
+        nx += none
+        nodes.push(Node { col: 2, label: upstream_host(a.ups[i].url), v: answers })
+        edges.push(Edge { a: m, b: m + 4 + i, v: answers, cls: "" })
+        edges.push(Edge { a: m + 4 + i, b: ok, v: good, cls: "" })
+        edges.push(Edge { a: m + 4 + i, b: ok + 1, v: none, cls: "dim" })
+    }
+    edges.push(Edge { a: m + 1, b: ok, v: all[1] - cached_nx, cls: "cachel" })
+    edges.push(Edge { a: m + 1, b: ok + 1, v: cached_nx, cls: "dim" })
+    nodes.push(Node { col: 3, label: "Answered", v: answered })
+    nodes.push(Node { col: 3, label: "No such name", v: nx, cls: "dim" })
+    (move nodes, move edges)
+}
+
+priv fn App.flow_view(a: App) -> str {
+    let (nodes, edges) = a.flow_data()
+    let any: u64 = 0
+    for i in 0..nodes.len() {
+        if nodes[i].col == 0 { any += nodes[i].v }
+    }
+    if any == 0 { return blank("Nothing in this time", "Pick a longer time span.", "") }
+    if a.as_table {
+        let rows: Vec<Vec<str>> = []
+        for i in 0..edges.len() {
+            if edges[i].v > 0 { rows.push([esc(nodes[edges[i].a].label), esc(nodes[edges[i].b].label), n0(edges[i].v)]) }
+        }
+        return table(["From", "To", "Queries"], rows)
+    }
+    let tall = a.narrow()
+    let width = if tall { 360.0 } else { 1100.0 }
+    let height = 480.0
+    let n = nodes.len()
+    let scale = 0.0
+    if tall {
+        scale = width / any.to_f64()
+        // Every node gets room for its label, so the scale shrinks until each row fits.
+        for col in 0..4u64 {
+            for _ in 0..200 {
+                let used = 0.0
+                let shrinkable = false
+                for i in 0..n {
+                    if nodes[i].col != col || nodes[i].v == 0 { continue }
+                    let w = nodes[i].v.to_f64() * scale
+                    used += std.f64.max(w, 84.0)
+                    if w > 84.0 { shrinkable = true }
+                }
+                if used <= width + 0.5 || !shrinkable { break }
+                scale *= 0.96
+            }
+        }
+    } else {
+        let most: u64 = 0
+        let max_nodes: u64 = 0
+        for col in 0..4u64 {
+            let sum: u64 = 0
+            let k: u64 = 0
+            for i in 0..n {
+                if nodes[i].col == col && nodes[i].v > 0 {
+                    sum += nodes[i].v
+                    k += 1
+                }
+            }
+            most = std.num.max(most, sum)
+            max_nodes = std.num.max(max_nodes, k)
+        }
+        scale = (height - 26.0 * (max_nodes - 1).to_f64() - 8.0) / most.to_f64()
+    }
+    for col in 0..4u64 {
+        let used = 0.0
+        let k: u64 = 0
+        for i in 0..n {
+            if nodes[i].col != col || nodes[i].v == 0 { continue }
+            let w = nodes[i].v.to_f64() * scale
+            used += if tall { std.f64.max(w, 84.0) } else { std.f64.max(w, 2.0) }
+            k += 1
+        }
+        if k == 0 { continue }
+        let squeeze = if tall { std.f64.min(1.0, width / used) } else { 1.0 }
+        let free = if tall { std.f64.max(0.0, width - used) / (k + 1).to_f64() } else { 26.0 }
+        let at = if tall { free } else { (height - used - 26.0 * (k - 1).to_f64()) / 2.0 }
+        for i in 0..n {
+            if nodes[i].col != col || nodes[i].v == 0 { continue }
+            let node = nodes.items.slice_mut(i, i + 1)
+            let w = node[0].v.to_f64() * scale
+            if tall {
+                let slot = std.f64.max(w, 84.0) * squeeze
+                node[0].h = std.f64.max(1.5, w)
+                node[0].x = at + (slot - node[0].h) / 2.0
+                node[0].m = at + slot / 2.0
+                node[0].y = 34.0 + col.to_f64() * 118.0
+                at += slot + free
+            } else {
+                node[0].h = std.f64.max(2.0, w)
+                // The names of sites and devices stand left of the first column.
+                node[0].x = 200.0 + col.to_f64() * (width - 390.0) / 3.0
+                node[0].y = at
+                at += node[0].h + 26.0
+            }
+        }
+    }
+    let g = ""
+    for i in 0..edges.len() {
+        if edges[i].v == 0 { continue }
+        let from = edges[i].a
+        let to = edges[i].b
+        let w = std.f64.max(1.0, edges[i].v.to_f64() * scale)
+        let d = if tall {
+            let x0 = nodes[from].x + nodes[from].o + w / 2.0
+            let x1 = nodes[to].x + nodes[to].i + w / 2.0
+            let y0 = nodes[from].y + 10.0
+            let y1 = nodes[to].y
+            let m = (y0 + y1) / 2.0
+            "M${f1(x0)} ${f1(y0)}C${f1(x0)} ${f1(m)} ${f1(x1)} ${f1(m)} ${f1(x1)} ${f1(y1)}"
+        } else {
+            let y0 = nodes[from].y + nodes[from].o + w / 2.0
+            let y1 = nodes[to].y + nodes[to].i + w / 2.0
+            let x0 = nodes[from].x + 12.0
+            let x1 = nodes[to].x
+            let m = (x0 + x1) / 2.0
+            "M${f1(x0)} ${f1(y0)}C${f1(m)} ${f1(y0)} ${f1(m)} ${f1(y1)} ${f1(x1)} ${f1(y1)}"
+        }
+        nodes[from].o += w
+        nodes[to].i += w
+        g.push("<path class=\"link ${edges[i].cls}\" stroke-width=\"${f1(w)}\" d=\"$d\" data-tip=\"${esc(nodes[from].label)} to ${esc(nodes[to].label)}|${n0(edges[i].v)} queries\"/>")
+    }
+    for i in 0..n {
+        if nodes[i].v == 0 { continue }
+        let cls = nodes[i].cls.clone()
+        // The table and the tip have the whole name.
+        let label = if nodes[i].col == 0 && !tall { cut(nodes[i].label, 22) } else { nodes[i].label.clone() }
+        let count = n0(nodes[i].v)
+        let x = nodes[i].x
+        let y = nodes[i].y
+        let h = nodes[i].h
+        if tall {
+            let m = f1(nodes[i].m)
+            g.push("<rect class=\"node $cls\" x=\"${f1(x)}\" y=\"${f1(y)}\" width=\"${f1(h)}\" height=\"10\" rx=\"3\"/><text class=\"t-name t-small halo\" x=\"$m\" y=\"${f1(y - 18.0)}\" text-anchor=\"middle\">${esc(cut(label, 14))}</text><text class=\"t-num t-small halo\" x=\"$m\" y=\"${f1(y - 5.0)}\" text-anchor=\"middle\">$count</text>")
+            continue
+        }
+        let first = nodes[i].col == 0
+        let tx = f1(if first { x - 10.0 } else { x + 22.0 })
+        let anchor = if first { "end" } else { "start" }
+        if h < 24.0 {
+            g.push("<rect class=\"node $cls\" x=\"${f1(x)}\" y=\"${f1(y)}\" width=\"12\" height=\"${f1(h)}\" rx=\"1\"/><text class=\"t-name\" x=\"$tx\" y=\"${f1(y + h / 2.0 + 5.0)}\" text-anchor=\"$anchor\">${esc(label)}<tspan class=\"t-num\" dx=\"8\">$count</tspan></text>")
+        } else {
+            g.push("<rect class=\"node $cls\" x=\"${f1(x)}\" y=\"${f1(y)}\" width=\"12\" height=\"${f1(h)}\" rx=\"3\"/><text class=\"t-name\" x=\"$tx\" y=\"${f1(y + h / 2.0 - 2.0)}\" text-anchor=\"$anchor\">${esc(label)}</text><text class=\"t-num\" x=\"$tx\" y=\"${f1(y + h / 2.0 + 14.0)}\" text-anchor=\"$anchor\">$count</text>")
+        }
+    }
+    if tall { return "<svg class=\"pic sankey\" viewBox=\"0 0 360 402\" role=\"group\" aria-label=\"Where the queries went\">$g</svg>" }
+    "<div class=\"wide\"><svg class=\"pic sankey\" viewBox=\"0 0 1100 ${f1(height)}\" role=\"group\" aria-label=\"Where the queries went\">$g</svg></div>"
+}
+
+// ---- answer times ----
+
+/// The upper edges of the bands of answer times.
+priv fn band_names() -> Vec<str> { ["50 µs", "100 µs", "250 µs", "500 µs", "1 ms", "2.5 ms", "5 ms", "10 ms", "50 ms", "100 ms", "500 ms", "5 s"] }
+
+/// Answers of the upstreams by the time they took, over time.
+priv fn App.times_view(a: App) -> str {
+    let s = a.span_of("times")
+    let n = a.spans[s].bands.len() / (2 * BANDS)
+    let names = band_names()
+    let at = BANDS
+    if a.as_table {
+        let rows: Vec<Vec<str>> = []
+        for i in 0..BANDS {
+            let sum: u64 = 0
+            for x in 0..n { sum += a.spans[s].bands[x * 2 * BANDS + at + i] }
+            rows.push([names[i].clone(), n0(sum)])
+        }
+        return table(["Up to", "Answers"], rows)
+    }
+    let g = a.time_grid(s, at, 1000.0, "From an upstream")
+    if g == "" { return blank("Nothing in this time", "Pick a longer time span.", "") }
+    "<div class=\"wide\">$g</div>"
+}
+
+/// Answer times as cells, time across and band up; `at` is the first band (0 cache). Empty without answers.
+pub fn App.time_grid(a: App, s: u64, at: u64, width: f64, what: str) -> str {
+    let n = a.spans[s].bands.len() / (2 * BANDS)
+    let names = band_names()
+    let max: u64 = 0
+    for x in 0..n {
+        for i in 0..BANDS { max = std.num.max(max, a.spans[s].bands[x * 2 * BANDS + at + i]) }
+    }
+    if max == 0 { return "" }
+    let ch: u64 = 19
+    let cw = (width - 64.0) / n.to_f64()
+    let now = a.spans[s].bands_at
+    let g = ""
+    for i in 0..BANDS {
+        let y = (BANDS - 1 - i) * ch
+        if i % 2 == 0 { g.push("<text class=\"ax\" x=\"0\" y=\"${y + 14}\">${names[i]}</text>") }
+        for x in 0..n {
+            let v = a.spans[s].bands[x * 2 * BANDS + at + i]
+            if v == 0 { continue }
+            g.push("<rect class=\"cell l${level(v, max)}\" x=\"${f1(64.0 + x.to_f64() * cw)}\" y=\"$y\" width=\"${f1(cw - 1.0)}\" height=\"${ch - 2}\" rx=\"1.5\" data-tip=\"${when(local(slot_at(s, x, now), a.tz), s)}, up to ${names[i]}|${n0(v)} answers\"/>")
+        }
+    }
+    g.push(a.ticks(s, now, 64.0, cw, BANDS * ch + 15))
+    g.push(a.event_marks(s, 64.0, width, (BANDS * ch).to_f64()))
+    "<svg class=\"pic\" viewBox=\"0 0 ${f1(width)} ${BANDS * ch + 20}\" role=\"img\" aria-label=\"$what, answers by time taken, ${span_say(s)}\">$g</svg>"
+}
+
+// ---- memory ----
+
+/// The parts of the process memory: label, bytes, what it holds.
+priv fn App.memory_parts(a: App) -> (Vec<str>, Vec<u64>, Vec<str>) {
+    let names: Vec<str> = ["Blocklists", "Cache", "Statistics", "Log", "Program"]
+    if a.info is .Some(i) {
+        let known = i.list_bytes + i.cache_bytes + i.stats_bytes + i.log_bytes
+        let program = if i.rss > known { i.rss - known } else { 0 }
+        let says: Vec<str> = ["${n0(i.rules)} rules, 8 bytes each", "${n0(i.cache_len)} of ${n0(i.cache_max)} entries", "counters and top lists for every time span", "${n0(i.log_size)} of the last queries", "code, TLS and connections"]
+        return (names, [i.list_bytes, i.cache_bytes, i.stats_bytes, i.log_bytes, program], says)
+    }
+    (names, [0, 0, 0, 0, 0], ["", "", "", "", ""])
+}
+
+priv fn App.memory_bar(a: App) -> str {
+    let (names, sizes, _) = a.memory_parts()
+    let sum: u64 = 0
+    for i in 0..5u64 { sum += sizes[i] }
+    let full = std.num.max(sum, 1)
+    let out = "<svg class=\"mem\" viewBox=\"0 0 120 6\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"${mb(sum)} used\">"
+    let x = 0.0
+    for i in 0..5u64 {
+        let w = 120.0 * ratio(sizes[i], full)
+        out.push("<rect class=\"m$i\" x=\"${f1(x)}\" width=\"${f1(if w > 0.8 { w - 0.3 } else { 0.5 })}\" height=\"6\" data-tip=\"${names[i]}|${mb(sizes[i])}\"/>")
+        x += w
+    }
+    out.push("</svg>")
+    out
+}
+
+priv fn App.memory_view(a: App) -> str {
+    let (names, sizes, says) = a.memory_parts()
+    if a.as_table {
+        let rows: Vec<Vec<str>> = []
+        for i in 0..5u64 { rows.push([names[i].clone(), mb(sizes[i])]) }
+        return table(["Part", "Memory"], rows)
+    }
+    let rss: u64 = 0
+    if a.info is .Some(i) { rss = i.rss }
+    let h = "<p class=\"lead num\"><b>${mb(rss)}</b> in use</p>${a.memory_bar()}<ul class=\"memkey\">"
+    for i in 0..5u64 {
+        h.push("<li><svg viewBox=\"0 0 10 10\" aria-hidden=\"true\"><rect class=\"m$i\" width=\"10\" height=\"10\" rx=\"2.5\"/></svg><span>${names[i]}<small>${says[i]}</small></span><span class=\"num\">${mb(sizes[i])}</span></li>")
+    }
+    h.push("</ul>")
+    h
+}
+

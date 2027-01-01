@@ -1,0 +1,123 @@
+namespace hemux
+
+// The DNS thread's part of the dashboard: what needs the server's state. Everything else is in `ui.blood`.
+
+/// Handles what the UI thread asked for.
+fn Server.ui_messages(mut s: Server, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    while s.ui.len_linear() == 1 {
+        let .Ok(m) = s.ui[0].from_ui.try_recv() else { return }
+        match move m {
+            .Status { conn } => s.tell(.Status { conn, st: s.status(now) })
+            .Cache { conn, from } => {
+                let out = std.bytes.Bytes.new()
+                s.cache_page(from, now, mut out)
+                s.tell(.Done { conn, status: 200, binary: true, body: move out })
+            }
+            .Action { conn, body } => {
+                let out = std.bytes.Bytes.new()
+                let status: u16 = 200
+                if (try s.action(body, now)) is .Err(e) {
+                    status = e.status
+                    out.push_str(e.why)
+                }
+                s.tell(.Done { conn, status, binary: false, body: move out })
+            }
+            .Live { cfg } => s.apply_live(move cfg)
+            .Apply { conn, cfg, back } => {
+                // Otherwise `switch` or `change_step` answers.
+                if (try s.begin(move cfg, conn, back, now)) is .Err(e) { s.tell(.Applied { conn, back, status: e.status, why: e.why, same: [] }) }
+            }
+            .Bye { failed } => {
+                // They feed the dashboard.
+                s.dismiss(0)
+                s.ui[0].ending = true
+                s.ui[0].failed = failed
+            }
+        }
+    }
+}
+
+/// What the page shows that the statistics do not hold. The UI thread adds what it knows itself.
+priv fn Server.status(s: Server, now: u64) -> Status needs { std.sys.Clock } {
+    let (lists, refresh) = s.lists.status()
+    let st = Status { now: wall_ms(), listen: s.cfg.bind.text(), lists, refresh }
+    for li in 0..s.links.len_linear() {
+        let up = s.links[li].up
+        st.upstreams.push(UpstreamStatus { url: s.links[li].name.clone(), up, note: if up { "" } else { s.drops[li].clone() } })
+    }
+    s.list.read { l =>
+        st.rules = l.rules()
+        st.list_bytes = st.rules * 8 + l.patterns.len()
+    }
+    st.cache_max = s.cfg.cache_max
+    s.cache.each { c =>
+        st.cache_len += c.map.len()
+        let keys = c.map.keys_view()
+        let values = c.map.values_view()
+        // Key, answer and about 64 bytes of the entry itself.
+        for i in 0..keys.len { st.cache_bytes += keys[i].len() + values[i].wire.len() + 64 }
+    }
+    if s.paused_until > now { st.paused_s = (s.paused_until - now + 999 * MS) / (1000 * MS) }
+    st
+}
+
+/// The answer to `GET /cache?from=<from>`.
+priv fn Server.cache_page(s: Server, from: u64, now: u64, mut out: std.bytes.Bytes) needs { std.sys.Clock } {
+    let total: u64 = 0
+    s.cache.each { c => total += c.map.len() }
+    let at = cache_start(wall_ms(), total, std.num.min(from, total), s.cfg.cache_max, mut out)
+    // Entry `from` counts through the parts in their order. A page is at most a few hundred rows.
+    let skip = from
+    let full = false
+    s.cache.each { c =>
+        let n = c.map.len()
+        if !full && skip < n { full = !cache_rows(c, skip, now, at, mut out) }
+        skip = skip.saturating_sub(n)
+    }
+    cache_done(at, mut out)
+}
+
+/// The rows of one part of the cache from its entry `from`. False when the page is full.
+priv fn cache_rows(c: Cache, from: u64, now: u64, at: u64, mut out: std.bytes.Bytes) -> bool {
+    let keys = c.map.keys_view()
+    let values = c.map.values_view()
+    for i in from..keys.len {
+        let n = keys[i].len()
+        if n < 6 { continue }
+        let end = values[i].at + values[i].ttl.to_u64() * 1000 * MS
+        let left: i64 = if end >= now { ((end - now) / (1000 * MS)).to_i64() } else { 0 - ((now - end) / (1000 * MS)).to_i64() }
+        let qtype = (keys[i][n - 5].to_u16() << 8) | keys[i][n - 4].to_u16()
+        if !cache_row(at, keys[i].view_of()[0..n - 5], qtype, values[i].ttl, left, values[i].hits, values[i].wire.view_of(), mut out) { return false }
+    }
+    true
+}
+
+priv fn Server.action(mut s: Server, body: str, now: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll } fails { Refused } {
+    if body == "resume" {
+        s.resume()
+    } else if body.starts_with("pause=") {
+        let minutes = std.num.parse_u64(body[6..].clone()) catch { _ => fail Refused { status: 400, why: "A pause is a number of minutes." } }
+        if minutes == 0 { s.resume() } else { s.pause(minutes, now) }
+    } else if body == "refresh-lists" {
+        s.lists.refresh_now(now)
+    } else if body == "flush-cache" {
+        s.cache.each { c => c.map.clear() }
+        s.note(.Other, "cache emptied")
+    } else if body.starts_with("flush-cache=") {
+        let wire = [0u8; 256]
+        let n = domain_wire(std.bytes.of_str(body[12..].clone()), mut wire)
+        if n == 0 { fail Refused { status: 400, why: "This is not a domain name." } }
+        // Every type of the name.
+        s.cache.each { c =>
+            let gone: Vec<Vec<u8>> = []
+            for k in c.map.keys_view() {
+                if k.len() == n + 5 && k.view_of()[0..n].eq(wire[..n]) { gone.push(k.clone()) }
+            }
+            for k in gone { let _ = c.map.remove(k) }
+        }
+    } else if body == "clear-stats" {
+        s.tell(.Clear)
+    } else {
+        fail Refused { status: 400, why: "hemux does not know this action." }
+    }
+}

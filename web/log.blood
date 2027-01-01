@@ -1,0 +1,99 @@
+namespace web
+
+// The Log page. Every name here was chosen by some device in the network: it goes through `esc`.
+
+priv fn App.kind_of(a: App, i: u64) -> str {
+    match a.rows[i].result { 0 => "cache", 1 => "upstream", 2 => "blocked", 3 => "override", _ => "failed" }
+}
+
+fn result_tag(result: u64) -> str {
+    let (word, cls, ic): (str, str, str) = match result {
+        0 => ("Cache", "pass", "bolt"),
+        1 => ("Upstream", "pass", "up"),
+        2 => ("Blocked", "stop", "stop"),
+        3 => ("Local", "same", "home"),
+        _ => ("Failed", "same", "warn"),
+    }
+    "<span class=\"res $cls\">${icon(ic)}$word</span>"
+}
+
+priv fn App.matches(a: App, i: u64) -> bool {
+    (a.filter == "" || a.rows[i].name.contains(std.text.ascii_lower_str(a.filter))) && (a.result == "" || a.kind_of(i) == a.result) &&
+        (a.who == "" || !a.has_clients() || (a.rows[i].hi == a.who_hi && a.rows[i].lo == a.who_lo))
+}
+
+/// One row of the table. `fresh` rows flash once.
+pub fn App.log_row(a: App, i: u64, fresh: bool) -> str {
+    let name = a.rows[i].name.clone()
+    let seq = a.rows[i].seq
+    let result = a.rows[i].result
+    let by = if result == 1 && a.rows[i].upstream < a.ups.len() { upstream_host(a.ups[a.rows[i].upstream].url) } else if result == 1 { "removed" } else { "hemux" }
+    let shown = if a.rows[i].inexact { "…$name" } else { name.clone() }
+    let can = result != 3 && !a.rows[i].inexact && ruleable(name)
+    let clients = a.has_clients()
+    let hi = a.rows[i].hi
+    let lo = a.rows[i].lo
+    let button = if !can { "" } else if clients { a.client_button(name, result == 2, hi, lo, "small") } else { a.rule_button(name, result == 2, "small") }
+    // On a phone the whole row opens, so the name of the client is no link there.
+    let who = if !clients { "" } else { "<td class=\"clip who\">${a.client_link(hi, lo, !a.narrow())}</td>" }
+    let open = a.open_row == seq
+    let cell = if a.narrow() { "<button type=\"button\" class=\"rowname\" data-act=\"row-open\" data-arg=\"$seq\" aria-expanded=\"$open\">${esc(shown)}</button>" } else { esc(shown) }
+    let cls = "${if fresh { "fresh " } else { "" }}${if open { "open" } else { "" }}"
+    "<tr data-key=\"$seq\" class=\"$cls\"><td class=\"num dim\">${hms(local(a.rows[i].at, a.tz))}</td>$who<td class=\"mono name\">$cell</td><td class=\"dim ty\">${qtype_name(a.rows[i].qtype)}</td><td class=\"rs\">${result_tag(result)}</td><td class=\"dim by num\">${esc(by)}</td><td class=\"right num took\">${took(a.rows[i].took_us)}</td><td class=\"act\">$button</td></tr>"
+}
+
+pub fn App.view_log(mut a: App) -> str {
+    let log_size = a.log_size()
+    let sizes: Vec<u64> = [0, 100, 500, 2000, 10_000]
+    if !sizes.contains(log_size) { sizes.push(log_size) }
+    sizes.sort()
+    let size = "<label class=\"inline\">Keep <select data-act=\"log-size\">"
+    for n in sizes {
+        let sel = if n == log_size { "selected" } else { "" }
+        let word = if n == 0 { "nothing" } else { "last ${n0(n)}" }
+        size.push("<option value=\"$n\" $sel>$word</option>")
+    }
+    size.push("</select></label>")
+    let h = "<h1 class=\"sr\">Log</h1>"
+    if log_size == 0 {
+        h.push("<div class=\"filters end\">$size</div>${blank("The log is off", "hemux keeps no queries. Counters and top lists still work.", btn("Keep the last 500", "log-on", "", "primary", "", ""))}")
+        return h
+    }
+    // New rows wait while someone is at the list, so the wrong name does not get blocked.
+    let hold = (a.flags & FLAG_BUSY) != 0 || a.open_row != 0
+    if a.entering || (!a.frozen && !hold) || a.shown == 0 { a.shown = a.log_at }
+    let rows = ""
+    let count: u64 = 0
+    let missed: u64 = 0
+    let n = a.rows.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if !a.matches(i) { continue }
+        if a.rows[i].seq > a.shown {
+            missed += 1
+        } else if count < 60 {
+            rows.push(a.log_row(i, a.was_shown > 0 && a.rows[i].seq > a.was_shown))
+            count += 1
+        }
+    }
+    a.was_shown = a.shown
+    let results = seg("fr", a.result, ["|All", "blocked|Blocked", "cache|Cache", "upstream|Upstream", "override|Local"], "Result")
+    let freeze = btn(if a.frozen { "Continue" } else { "Hold still" }, "freeze", "", if a.frozen { "primary" } else { "" }, if a.frozen { "play" } else { "pause" }, "")
+    let who = ""
+    let head = ""
+    let table_cls = "log"
+    if a.has_clients() {
+        who = a.client_select()
+        head = "<th class=\"h-c\">Device</th>"
+        table_cls = "log has-c"
+    }
+    h.push("<div class=\"filters\"><input type=\"search\" id=\"fq\" placeholder=\"Find a name\" aria-label=\"Find a name\" value=\"${esc(a.filter)}\">$who$results<div class=\"tools far\">$size$freeze</div></div>")
+    let catch_up = if missed > 0 && !a.frozen { "<button type=\"button\" id=\"log-new\" class=\"primary\" data-act=\"log-catch\">$missed new</button>" } else { "<button type=\"button\" id=\"log-new\" class=\"primary\" data-act=\"log-catch\" hidden></button>" }
+    let none = if rows != "" { "" } else if a.filter != "" || a.result != "" || (a.who != "" && a.has_clients()) {
+        blank("No query matches", "Try a shorter name or another result.", btn("Clear the filter", "clear-filter", "", "", "", ""))
+    } else {
+        blank("Waiting for the next query", "It shows up here by itself.", "")
+    }
+    h.push("$catch_up<section class=\"panel flush\" aria-label=\"Recent queries\"><table class=\"$table_cls\"><thead><tr><th class=\"h-t\">Time</th>$head<th>Name</th><th class=\"h-y\">Type</th><th class=\"h-r\">Result</th><th class=\"h-b\">Answered by</th><th class=\"h-m right\">Took</th><th class=\"h-a\"><span class=\"sr\">Actions</span></th></tr></thead><tbody id=\"log-rows\" data-hold>$rows</tbody></table><div id=\"log-none\">$none</div></section>")
+    h
+}

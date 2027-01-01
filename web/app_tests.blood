@@ -1,0 +1,236 @@
+namespace web
+
+priv const EVIL: str = "<img src=x>"
+
+priv fn evil_wire() -> Vec<u8> {
+    let out: Vec<u8> = [11]
+    for i in 0..EVIL.len() { out.push(EVIL.byte(i)) }
+    out.push(0)
+    out
+}
+
+test "a name from the network is text on every page that shows it" {
+    let s = hemux.Stats.new(1_000_000, 10)
+    s.query(1_000_100, evil_wire(), 1, .Upstream, 0, 0, 40_000_000, 44, 131)
+    s.query(1_000_200, evil_wire(), 1, .Blocked, 0, 0, 40_000, 44, 60)
+    s.event(1_000_200, .Config, EVIL)
+    let st = hemux.Status { now: 1_000_300, listen: EVIL, refresh: EVIL }
+    st.upstreams.push(hemux.UpstreamStatus { url: "h3://<img src=x>/dns-query", up: false, note: EVIL })
+    st.lists.push(hemux.ListStatus { source: EVIL, rules: 1, ignored: 1, at: 1 })
+    let data = std.bytes.Bytes.new()
+    hemux.encode_data(s, st, "info,ups,heat,events,lists", .Some(0), mut data)
+    let cache = std.bytes.Bytes.new()
+    let at = hemux.cache_start(1_000_300, 1, 0, 1000, mut cache)
+    assert hemux.cache_row(at, evil_wire(), 1, 60, 30, 3, b"", mut cache)
+    hemux.cache_done(at, mut cache)
+
+    let a = App { logged_in: true }
+    let (cfg, _, _) = parse_config("hash x\nset upstream.address <img\nitem lists.block <img src=x>\nitem lists.blocklists <img src=x>\nitem upstream.address <img src=x>\noverride <img src=x>\ntoml\n# </textarea><img src=x>\n")
+    a.cfg = move cfg
+    a.take_data(data.view_of())
+    let names = head(1_000_300)
+    for span in [3u64, ALL] {
+        table_head(mut names, 19, span, 76, 2)
+        put_name(mut names, false, EVIL, [2, 1, 0, 0])
+        put_name(mut names, true, EVIL, [0, 0, 0, 1])
+    }
+    let d = decode(names.view_of())
+    a.take_spans(std.mem.replace(mut d.spans, []))
+    assert a.spans[3].names.len() == 2
+    // The traffic map's names come in the same table and have their own place.
+    a.asked_map = true
+    let m = decode(names.view_of())
+    a.take_spans(std.mem.replace(mut m.spans, []))
+    assert a.spans[3].map.len() == 2 && a.spans[3].names.len() == 2
+    a.page = "cache"
+    a.take_cache(cache.view_of())
+    assert a.rows.len() == 2 && a.cache.len() == 1
+    a.pop = "cache"
+    let pages = ["overview|heat", "log|heat", "rules|heat", "settings|heat", "insights|heat", "insights|memory", "insights|traffic", "insights|flow", "insights|times", "cache|heat", "upstreams|heat", "devices|heat"]
+    for spec in pages {
+        let p = spec.split("|")
+        a.page = p[0].clone()
+        a.pic = p[1].clone()
+        for table in [false, true] {
+            a.as_table = table
+            a.cache_as_table = table
+            a.cmds = ""
+            a.render()
+            assert !a.cmds.contains("<img")
+            if spec == "settings|heat" { assert a.cmds.contains("# &lt;/textarea&gt;&lt;img") }
+        }
+    }
+    a.page = "log"
+    a.cmds = ""
+    a.render()
+    assert a.cmds.contains("&lt;img src=x&gt;")
+}
+
+/// The tag of the request for tables among the commands, or empty.
+priv fn asked(cmds: str) -> str {
+    let parts = cmds.split("\0")
+    for p in parts {
+        if p.starts_with("data.") { return p.split(" ")[0].clone() }
+    }
+    ""
+}
+
+/// The smallest answer a poll accepts: an info table of zeros.
+priv fn empty_data() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..4u64 { out.push("HXD1".byte(i)) }
+    for _ in 0..8 { out.push(0) }
+    for c in [1u8, 0, 8, 1, 8, 1, 0, 0] { out.push(c) }
+    for _ in 0..264 { out.push(0) }
+    out
+}
+
+priv fn step(mut a: App, kind: str, target: str) -> str {
+    a.cmds = ""
+    let data = empty_data()
+    let body = if target.starts_with("data.") && target.ends_with(" 200") { data.view_of() } else { data.view_of()[0..0] }
+    a.event(kind, target, body)
+    a.cmds.clone()
+}
+
+test "one poll at a time, and polling comes back after every kind of end" {
+    let a = App { logged_in: true }
+    assert asked(step(mut a, "timer", "poll")) == "data.1"
+    // While it is out nothing more is sent; the answer is followed at once.
+    assert asked(step(mut a, "visible", "")) == ""
+    assert asked(step(mut a, "http", "data.1 200")) == "data.2"
+    // One miss is a hiccup, two are told.
+    assert step(mut a, "http", "data.2 0").contains("timer\0poll\02000") && !a.lost()
+    assert asked(step(mut a, "timer", "poll")) == "data.3"
+    assert step(mut a, "http", "data.3 0").contains("does not answer") && a.lost()
+    let _ = step(mut a, "timer", "poll")
+    let _ = step(mut a, "http", "data.4 200")
+    assert !a.lost()
+    // A time out is told at once, but not while the confirm bar counts down.
+    let _ = step(mut a, "timer", "poll")
+    let _ = step(mut a, "http", "data.5 408")
+    assert a.lost()
+    a.confirm_s = 30
+    assert !a.lost()
+    a.confirm_s = 0
+    // Hidden: the answer arrives, the next poll is not sent, showing the page sends it.
+    assert asked(step(mut a, "timer", "poll")) == "data.6"
+    a.flags = FLAG_HIDDEN
+    let _ = step(mut a, "http", "data.6 200")
+    assert asked(step(mut a, "timer", "poll")) == ""
+    a.flags = 0
+    assert asked(step(mut a, "visible", "")) == "data.7"
+    // Logged out with a poll out: its late answer is ignored and the next login polls.
+    let _ = step(mut a, "click", "logout")
+    assert !a.logged_in && a.flight == 0 && a.login_err == ""
+    assert asked(step(mut a, "http", "login 200")) == "data.8"
+    let _ = step(mut a, "http", "data.7 401")
+    assert a.logged_in && a.flight == 8
+    let _ = step(mut a, "http", "data.8 401")
+    assert !a.logged_in && a.login_err.starts_with("Log in again")
+}
+
+test "a rule on a client row goes into its device, and a rename keeps the file's order" {
+    let (cfg, _, _) = parse_config("hash h\ndevice kids\nfrom 192.168.99.50\nblock video.test\nblocking true\ndevice tv\nfrom 192.168.99.0/24\nblocking false\nfilter_aaaa false\ntoml\n")
+    assert cfg.devices.len() == 2 && cfg.devices[1].aaaa == "false" && !cfg.devices[1].blocking
+    assert device_ops(cfg.devices[1].dup()) == "device 4\nname tv\nfrom 192.168.99.0/24\nblocking false\nfilter_aaaa false\n"
+    let a = App { logged_in: true }
+    a.cfg = move cfg
+    a.clients.push(Client { addr: "192.168.99.50", hi: 0, lo: 0xFFFF_C0A8_6332, q: 3, b: 1, last: 0, dev: 0 })
+    a.rule("video.test|192.168.99.50", false)
+    assert a.cmds.contains("undevice") == false && a.cmds.contains("device 3\nname kids\nfrom 192.168.99.50\nblocking true\n")
+    assert a.done_toast == "video.test is allowed for kids"
+
+    let text = "# [[device]]\n[[device]]\nname = \"a\"\n[[device]]\n# mine\n  name = 'b' # old\nfrom = []\n"
+    let .Some(renamed) = rename_toml(text, 1, "b", "new \"b\"") else { assert false; return }
+    assert renamed == "# [[device]]\n[[device]]\nname = \"a\"\n[[device]]\n# mine\nname = \"new \\\"b\\\"\"\nfrom = []\n"
+    assert rename_toml("device = []\n", 0, "a", "x").is_none()
+}
+
+priv fn device_cfg() -> str { "hash h\ndevice kids\nfrom 192.168.99.50\nblocking true\ntoml\n" }
+
+test "a change made while one is being saved runs after it, and not after a failed one" {
+    let a = App { logged_in: true }
+    let (cfg, _, _) = parse_config(device_cfg())
+    a.cfg = move cfg
+    a.open_dev = .Some(0)
+    a.event("change", "dev.from", b"192.168.99.51")
+    assert a.edit_busy
+    a.cmds = ""
+    a.event("change", "dev.blocking", b"0")
+    assert a.held.len() == 1 && !a.cmds.contains("/edit")
+    a.cmds = ""
+    a.event("http", "edit~0 200", b"hash i\ndevice kids\nfrom 192.168.99.51\nblocking true\ntoml\n")
+    assert a.held.len() == 0 && a.cmds.contains("hash i\ndevice 3\nname kids\nfrom 192.168.99.51\nblocking false\n")
+    a.event("change", "dev.aaaa", b"true")
+    a.event("http", "edit~0 400", b"no")
+    assert a.held.len() == 0 && !a.edit_busy
+}
+
+test "an Undo works only while the config is still what its change made it" {
+    let a = App { logged_in: true }
+    let (cfg, _, _) = parse_config(device_cfg())
+    a.cfg = move cfg
+    a.toast("first", "i\nset blocking.enabled true\n")
+    a.cmds = ""
+    a.event("click", "undo", b"0")
+    assert !a.edit_busy && a.cmds.contains("Nothing was undone")
+    a.cfg.hash = "i"
+    a.event("click", "undo", b"0")
+    assert a.edit_busy && a.cmds.contains("hash i\nset blocking.enabled true\n")
+}
+
+test "a save that can move devices lets no other change wait, and a login of an old session is dropped" {
+    let a = App { logged_in: true }
+    let (cfg, _, _) = parse_config(device_cfg())
+    a.cfg = move cfg
+    a.open_dev = .Some(0)
+    a.event("click", "toml-save", b"")
+    a.cmds = ""
+    a.event("change", "dev.blocking", b"0")
+    a.event("click", "toml-reset", b"")
+    assert a.held.len() == 0 && a.cmds.contains("Still saving") && !a.cmds.contains("#toml")
+    a.event("http", "save~0 200", b"hash i\ndevice kids\nfrom 192.168.99.50\nblocking true\ntoml\n")
+    a.event("change", "dev.blocking", b"0")
+    a.event("click", "toml-save", b"")
+    assert a.edit_busy && a.held.len() == 0
+    a.event("click", "logout", b"")
+    a.event("http", "login~0 200", b"token")
+    assert !a.logged_in
+}
+
+
+priv fn total(mut a: App, at: u64, q: u64) {
+    a.data_now = at
+    a.take_rate(q, 0)
+}
+
+priv fn upstream_app() -> App {
+    let a = App { logged_in: true }
+    let (cfg, _, _) = parse_config("hash h\nset upstream.mode forward\nitem upstream.address h3://8.8.8.8/dns-query\nitem upstream.fallback udp://9.9.9.9\ntoml\n")
+    a.cfg = move cfg
+    a
+}
+
+test "an upstream is moved and changed through both lists, matched by its address, and the last one stays" {
+    let a = upstream_app()
+    // `ups` of before a swap: the place says the other server.
+    a.ups = [Up { queries: 0, failures: 0, latency_us: 0, up: true, url: "udp://9.9.9.9", note: "" }, Up { queries: 0, failures: 0, latency_us: 0, up: true, url: "h3://8.8.8.8", note: "" }]
+    a.cfg.values[0] = "recursive"
+    let page = a.view_upstreams()
+    assert page.contains("These servers are not asked now") && page.contains("Not asked") && !page.contains("notice\" hidden")
+    a.cfg.values[0] = "forward"
+    assert (a.up_index("h3://8.8.8.8/dns-query", 0) ?? 9) == 1 && a.up_index("h3://1.1.1.1/dns-query", 0).is_none()
+    a.up_drop("main|0")
+    a.up_move("main|0")
+    assert !a.edit_busy
+    a.up_move("fall|0")
+    assert a.cmds.contains("list upstream.address 2\nh3://8.8.8.8/dns-query\nudp://9.9.9.9\nlist upstream.fallback 0\n")
+
+    let b = upstream_app()
+    b.submit_up("up-main", "udp://9.9.9.9")
+    assert !b.edit_busy && b.err_field == "up-main"
+    b.up_edit = "fall|0"
+    b.submit_up("up-edit", "udp://1.1.1.1")
+    assert b.cmds.contains("list upstream.fallback 1\nudp://1.1.1.1\n")
+}

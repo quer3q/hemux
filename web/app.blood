@@ -1,0 +1,1376 @@
+namespace web
+
+// The page: its state, the events the loader passes in and the commands it gets back.
+// A command is three texts, each ended by a NUL: operation, first and second argument.
+
+pub const FLAG_CALM: u32 = 1
+pub const FLAG_HIDDEN: u32 = 2
+/// Someone points at or tabs through a list, or has scrolled down.
+pub const FLAG_BUSY: u32 = 4
+pub const FLAG_PREFERS_LIGHT: u32 = 8
+
+pub struct App {
+    pub cmds: str = "",
+    pub now: u64 = 0,
+    pub tz: i64 = 0,
+    pub width: u64 = 1200,
+    pub flags: u32 = 0,
+    pub logged_in: bool = false,
+    pub page: str = "overview",
+    // Latest data.
+    pub data_now: u64 = 0,
+    pub info: Option<Info> = .None,
+    pub ups: Vec<Up> = [],
+    pub heat: Vec<u64> = [],
+    /// The last data of each span, and the span of each graph and list (see `range_ids`).
+    pub spans: Vec<SpanData> = no_spans(),
+    pub range: Vec<u64> = default_ranges(),
+    /// Everything since hemux started (table `total`).
+    pub since: Count = Count {},
+    pub events: Vec<Event> = [],
+    pub lists: Vec<ListRow> = [],
+    pub clients: Vec<Client> = [],
+    // The Devices page: the chosen address (or `rule-<i>`), whether it was chosen by hand (a phone
+    // then shows it alone), and the top names of `ctop_for`.
+    pub sel: str = "",
+    pub picked: bool = false,
+    pub ctop: Vec<Name> = [],
+    pub asked: str = "",
+    // Whether the last request asked for the traffic map's names.
+    pub asked_map: bool = false,
+    pub ctop_for: str = "",
+    // The log's client filter.
+    pub who: str = "",
+    pub who_hi: u64 = 0,
+    pub who_lo: u64 = 0,
+    // The device that is edited (that of the chosen row), and whether its rules are unfolded.
+    pub rules_open: bool = false,
+    pub open_dev: Option<u64> = .None,
+    pub draft: bool = false,
+    pub draft_name: str = "",
+    pub draft_from: str = "",
+    pub cfg: Cfg = Cfg {},
+    // The log, as far as this page has read it.
+    pub rows: Vec<Row> = [],
+    pub log_at: u64 = 0,
+    /// The rows start at the oldest one hemux has.
+    pub log_full: bool = false,
+    /// The last answer was a full page of the log, so there is more to read.
+    pub more: bool = false,
+    pub shown: u64 = 0,
+    pub was_shown: u64 = 0,
+    pub frozen: bool = false,
+    pub open_row: u64 = 0,
+    pub filter: str = "",
+    pub result: str = "",
+    // Overview: queries per second, from `total` as (time, queries) of the last polls.
+    pub rate: f64 = 0.0,
+    pub totals: Vec<(u64, u64, u64)> = [],
+    /// The part of `rate` that hemux answered itself.
+    pub own_rate: f64 = 0.0,
+    /// The menu as just set, until the config says it again.
+    pub menu: Option<bool> = .None,
+    /// An update of the lists was asked for at this time of hemux, and the last poll sent before
+    /// hemux took it (0: not taken yet).
+    pub updating: Option<u64> = .None,
+    pub update_poll: u64 = 0,
+    pub day_traffic: bool = false,
+    // Insights.
+    pub pic: str = "traffic",
+    pub as_table: bool = false,
+    pub heat_blocked: bool = false,
+    pub traffic_of: str = "all",
+    pub cache_domains: bool = false,
+    pub cache_as_table: bool = false,
+    pub cache: Vec<Cached> = [],
+    pub cache_next: Vec<Cached> = [],
+    pub cache_total: u64 = 0,
+    pub cache_max: u64 = 0,
+    pub cache_ticks: u64 = 0,
+    pub cache_sel: Option<u64> = .None,
+    pub popped: str = "",
+    pub seen: std.Map<str, u64> = Map.new(),
+    pub grown: std.Map<str, u64> = Map.new(),
+    pub grown_at: u64 = 0,
+    // The Upstreams page: the quantile of the chart, the server whose menu is open and the one
+    // whose address is edited, both as `main|<i>` or `fall|<i>`.
+    pub rtq: str = "p99",
+    pub up_sel: str = "",
+    pub up_edit: str = "",
+    // Forms and popups.
+    pub pop: str = "",
+    // Whose bundle of the stream is open: sites, devices or upstreams.
+    pub others: str = "",
+    pub edit_busy: bool = false,
+    pub done_toast: str = "",
+    pub done_undo: str = "",
+    pub done_clear: str = "",
+    pub field: str = "",
+    pub err_field: str = "",
+    pub err_text: str = "",
+    pub toml_edit: Option<str> = .None,
+    pub toml_err: str = "",
+    pub confirm_s: u64 = 0,
+    pub confirm_what: str = "",
+    pub paused_s: u64 = 0,
+    // The last few Undos, each `<config hash after its change>\n<ops or toml file>`; button `n` is
+    // `undos[n - undo_base]`.
+    pub undos: Vec<str> = [],
+    pub undo_base: u64 = 0,
+    /// Counts logouts: an answer to a request of an earlier one is dropped.
+    pub session: u64 = 0,
+    /// The hash the typed config text started from, and the text that is being saved.
+    pub toml_hash: str = "",
+    pub sent_toml: str = "",
+    /// Changes made while another was being saved.
+    pub held: Vec<Held> = [],
+    /// The device list changed: client tables asked for up to poll `stale_at` have old indexes.
+    pub stale: bool = false,
+    pub stale_at: u64 = 0,
+    pub login_err: str = "",
+    // The regular poll: the number of the request that is out (0: none), whether another was
+    // asked for meanwhile, and the answers missed in a row.
+    pub flight: u64 = 0,
+    pub polls: u64 = 0,
+    pub again: bool = false,
+    pub misses: u64 = 0,
+    /// The page was drawn anew; its entry animations run once.
+    pub entering: bool = true,
+}
+
+pub struct Held {
+    pub kind: str,
+    pub target: str,
+    pub value: str,
+    /// For a change of a device: its index.
+    pub dev: Option<u64> = .None,
+}
+
+pub const HELD_MAX: u64 = 4
+pub const UNDO_MAX: u64 = 4
+
+pub fn App.cmd(mut a: App, op: str, x: str, y: str) {
+    // NUL ends a part, so none may be inside one.
+    if x.contains("\0") || y.contains("\0") { return }
+    a.part(op)
+    a.part(x)
+    a.part(y)
+}
+
+priv fn App.part(mut a: App, s: str) {
+    a.cmds.push(s)
+    a.cmds.push_byte(0)
+}
+
+pub fn App.narrow(a: App) -> bool { a.width <= 720 }
+pub fn App.calm(a: App) -> bool { (a.flags & FLAG_CALM) != 0 }
+
+pub fn App.log_size(a: App) -> u64 {
+    if a.info is .Some(i) { i.log_size } else { 500 }
+}
+
+fn App.request(mut a: App, tag: str, method: str, url: str, body: str) {
+    let full = if tag.starts_with("data.") { tag.clone() } else { "$tag~${a.session}" }
+    a.cmd("req", "$full $method $url", body)
+}
+
+pub fn App.toast(mut a: App, text: str, undo: str) {
+    let b = ""
+    if undo != "" {
+        a.undos.push(undo.clone())
+        if a.undos.len() > UNDO_MAX {
+            let kept: Vec<str> = []
+            for i in 1..a.undos.len() { kept.push(a.undos[i].clone()) }
+            a.undos = move kept
+            a.undo_base += 1
+        }
+        b = btn("Undo", "undo", "${a.undo_base + a.undos.len() - 1}", "small quiet", "", "")
+    }
+    let ttl = if undo == "" { "4000" } else { "8000" }
+    a.cmd("toast", "<span>${esc(text)}</span>$b", ttl)
+}
+
+/// The page no longer shows what hemux has. One missed answer can be a hiccup, and while hemux
+/// waits for a confirm it may be moving to another address.
+pub fn App.lost(a: App) -> bool { a.misses >= 2 && a.confirm_s <= 1 }
+
+/// Asks for the tables the open page needs.
+priv fn App.fetch(mut a: App) {
+    if !a.logged_in || (a.flags & FLAG_HIDDEN) != 0 { return }
+    // One request at a time; what was asked meanwhile follows its answer.
+    if a.flight != 0 {
+        a.again = true
+        return
+    }
+    a.again = false
+    let url = "/data?tables=${a.tables()}"
+    a.asked_map = a.page == "insights" && a.pic == "traffic"
+    let lists_log = a.page == "log" || a.page == "devices"
+    a.asked = ""
+    if a.page == "devices" && a.sel != "" && !a.sel.starts_with("rule-") {
+        a.asked = a.sel.clone()
+        url.push(",ctop&client=${a.sel}")
+    }
+    if a.page == "overview" || lists_log {
+        if lists_log && !a.log_full {
+            a.rows.clear()
+            a.log_at = 0
+            a.log_full = true
+        }
+        // The overview only needs what is new enough to move across the stream.
+        if a.page == "overview" && a.info is .Some(i) {
+            if i.log_seq > a.log_at + LOG_ROWS_OVERVIEW {
+                a.rows.clear()
+                a.log_at = i.log_seq - LOG_ROWS_OVERVIEW
+                a.log_full = false
+            }
+        }
+        if a.info is .Some(_) || lists_log { url.push("&log=${a.log_at}") }
+    }
+    a.polls += 1
+    a.flight = a.polls
+    a.cmd("timer", "poll", "0")
+    a.request("data.${a.polls}", "GET", url, "")
+    if a.page == "cache" {
+        if a.cache_ticks == 0 {
+            a.cache_next.clear()
+            a.request("cache", "GET", "/cache?from=0", "")
+        }
+        // The whole cache is read again every 10 s.
+        a.cache_ticks = (a.cache_ticks + 1) % 5
+    }
+}
+
+/// The tables the open page shows, each once; spanned ones as `<name>.<span>`.
+fn App.tables(a: App) -> str {
+    let v: Vec<str> = ["info"]
+    let clients = a.has_clients()
+    match a.page {
+        "overview" => {
+            need(mut v, "ups")
+            need(mut v, "events")
+            // The stream, the digits and the rate come from `total`.
+            need(mut v, "total")
+            need(mut v, "sum.all")
+            if clients { need(mut v, "who.all") } else { a.need_names(mut v, ALL) }
+            a.need_span(mut v, "count", "chart")
+            a.need_span(mut v, "sum", "ups")
+            a.need_names(mut v, a.span_of("sites"))
+            a.need_names(mut v, a.span_of("stops"))
+            if clients { a.need_span(mut v, "who", "clients") }
+        }
+        "log" => need(mut v, "ups"),
+        "devices" => {
+            need(mut v, "ups")
+            // The empty page says how many queries came from its own machine alone.
+            if !clients { need(mut v, "total") }
+        }
+        "upstreams" => {
+            need(mut v, "ups")
+            need(mut v, "events")
+            a.need_span(mut v, "rt", "rt")
+            a.need_span(mut v, "sum", "uplist")
+        }
+        "cache" => {
+            need(mut v, "events")
+            a.need_span(mut v, "count", "cache")
+            a.need_span(mut v, "bands", "ctimes")
+        }
+        "rules" => need(mut v, "lists"),
+        "insights" => match a.pic {
+            "heat" => if a.span_of("heat") == 4 { need(mut v, "heat") } else { a.need_span(mut v, "count", "heat") },
+            "traffic" => a.need_span(mut v, "map", "traffic"),
+            "flow" => {
+                need(mut v, "ups")
+                a.need_span(mut v, "count", "flow")
+                a.need_span(mut v, "sum", "flow")
+                if clients { a.need_span(mut v, "who", "flow") } else { a.need_names(mut v, a.span_of("flow")) }
+            }
+            "times" => {
+                need(mut v, "events")
+                a.need_span(mut v, "bands", "times")
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    // Who the addresses are: every page that names a device.
+    if a.page == "devices" || (clients && (a.page == "overview" || a.page == "log" || (a.page == "insights" && a.pic == "flow"))) { need(mut v, "clients") }
+    let out = ""
+    for i in 0..v.len() {
+        if i > 0 { out.push(",") }
+        out.push(v[i])
+    }
+    out
+}
+
+priv fn need(mut v: Vec<str>, table: str) {
+    if !v.contains(table.clone()) { v.push(table.clone()) }
+}
+
+/// The sites of span `s`; the long table lands where the short one does (see `asked_map`).
+priv fn App.need_names(a: App, mut v: Vec<str>, s: u64) { need(mut v, "${if a.wide(s) { "map" } else { "names" }}.${span_name(s)}") }
+
+priv fn App.need_span(a: App, mut v: Vec<str>, table: str, id: str) { need(mut v, "$table.${span_name(a.span_of(id))}") }
+
+pub const LOG_ROWS_OVERVIEW: u64 = 256
+pub const CACHE_CELLS: u64 = 2000
+
+priv fn App.sign_out(mut a: App) {
+    a.logged_in = false
+    a.cmd("token", "", "")
+    a.cmd("timer", "poll", "0")
+    a.cfg = Cfg {}
+    a.info = .None
+    a.spans = no_spans()
+    a.since = Count {}
+    a.rate = 0.0
+    a.totals.clear()
+    a.menu = .None
+    a.updating = .None
+    a.up_edit = ""
+    a.clients.clear()
+    a.ctop.clear()
+    a.draft = false
+    a.open_dev = .None
+    a.who = ""
+    a.sel = ""
+    a.rows.clear()
+    a.log_at = 0
+    a.log_full = false
+    a.pop = ""
+    a.confirm_s = 0
+    a.flight = 0
+    a.again = false
+    a.misses = 0
+    // Nothing of a running change outlives the session.
+    a.session += 1
+    a.edit_busy = false
+    a.field = ""
+    a.done_toast = ""
+    a.done_undo = ""
+    a.done_clear = ""
+    a.sent_toml = ""
+    a.popped = ""
+    a.held.clear()
+    a.undo_base += a.undos.len()
+    a.undos.clear()
+    a.stale = false
+}
+
+priv fn App.signed_in(mut a: App) {
+    a.logged_in = true
+    a.login_err = ""
+    a.request("cfg", "GET", "/config", "")
+    a.fetch()
+}
+
+/// One change of the config: `ops` are `/edit` lines. `toast` is shown once it is saved.
+fn App.edit(mut a: App, ops: str, toast: str, undo: str) {
+    if a.waiting() { return }
+    if a.edit_busy || !a.cfg.loaded { return }
+    a.edit_busy = true
+    a.done_toast = toast.clone()
+    a.done_undo = undo.clone()
+    a.request("edit", "POST", "/edit", "hash ${a.cfg.hash}\n$ops")
+}
+
+fn App.waiting(mut a: App) -> bool {
+    if a.confirm_s == 0 { return false }
+    a.toast("Keep or undo the waiting change first", "")
+    a.cmd("focus", "[data-act=\"try-yes\"]", "")
+    true
+}
+
+priv fn App.set_key(mut a: App, key: str, value: str, toast: str) {
+    a.field = key.clone()
+    a.edit("set $key $value\n", toast, "")
+}
+
+priv fn App.lists_undo(a: App, ops: str) -> str {
+    let out = ""
+    for line in ops.split("\n") {
+        if !line.starts_with("list ") { continue }
+        let p = line.split(" ")
+        out.push(list_edit(p[1], a.cfg.list(p[1])))
+    }
+    out
+}
+
+/// Block or Allow. `arg` is the name, or `name|address` on a client's row: it then acts on the
+/// client's device where it has one.
+fn App.rule(mut a: App, arg: str, block: bool) {
+    let p = arg.split("|")
+    let name = p[0].clone()
+    let ip = if p.len() > 1 { p[1].clone() } else { "" }
+    let seen = false
+    for r in 0..a.rows.len() {
+        if a.rows[r].name == name && (ip == "" || addr_text(a.rows[r].hi, a.rows[r].lo) == ip) { seen = a.rows[r].result == 2 }
+    }
+    if ip != "" && a.ctop_for == ip {
+        for t in 0..a.ctop.len() {
+            if a.ctop[t].name == name && a.ctop[t].blocked { seen = true }
+        }
+    } else {
+        for s in 0..a.spans.len() {
+            for t in 0..a.spans[s].names.len() {
+                if a.spans[s].names[t].name == name && a.spans[s].names[t].blocked { seen = true }
+            }
+        }
+    }
+    let word = if block { "blocked" } else { "allowed" }
+    // Which device the client is in is not known until new client data came.
+    if ip != "" && a.stale {
+        a.toast("The devices just changed. Try again in a moment.", "")
+        return
+    }
+    if a.device_of(ip) is .Some(d) {
+        a.device_rule(d, name, block, seen, "$name is $word for ${a.cfg.devices[d].name}")
+        return
+    }
+    let ops = rule_edit(a.cfg, name, block, seen)
+    if ops == "" { return }
+    let undo = a.lists_undo(ops)
+    let whom = if a.has_clients() { " for everyone" } else { "" }
+    a.edit(ops, "$name is $word$whom", undo)
+}
+
+priv fn App.remove_entry(mut a: App, key: str, value: str) {
+    if key == "dev-block" || key == "dev-allow" { return a.device_drop(key, value) }
+    if key == "overrides" {
+        for i in 0..a.cfg.names.len() {
+            if a.cfg.names[i] == value {
+                let undo = "override $value ${a.cfg.addrs[i]}\n"
+                a.edit("unoverride $value\n", "$value removed", undo)
+                return
+            }
+        }
+        return
+    }
+    let full = match key { "blocklists" => "lists.blocklists", "block" => "lists.block", _ => "lists.allow" }
+    let old = a.cfg.list(full)
+    let keep: Vec<str> = []
+    for v in old {
+        if v != value { keep.push(v.clone()) }
+    }
+    let undo = list_edit(full, old)
+    let toast = if key == "blocklists" { "List removed" } else { "$value removed" }
+    a.edit(list_edit(full, keep), toast, undo)
+}
+
+priv fn App.add_entry(mut a: App, kind: str, v: str, second: str) {
+    if v == "" {
+        a.cmd("focus", "[data-add=\"$kind\"] input", "")
+        return
+    }
+    if a.waiting() { return }
+    a.err_field = ""
+    a.field = kind.clone()
+    if kind == "dev-block" || kind == "dev-allow" { return a.device_add(kind, v) }
+    let ops = ""
+    if kind == "overrides" {
+        if !is_name(if v.starts_with("*.") { v[2..v.len()].clone() } else { v.clone() }) { return a.complain(kind, "Write a name such as nas.home or *.lab.home") }
+        if !is_ip(second) { return a.complain(kind, "Add the address this name should get, such as 192.168.99.10") }
+        ops = "override $v $second\n"
+    } else if kind == "blocklists" {
+        let https = v.starts_with("https://") && v.len() > 8
+        if !(https || (v.starts_with("/") && v.len() > 1)) || v.contains(" ") { return a.complain(kind, "A list is an https link or a full file path") }
+        let l = a.cfg.list("lists.blocklists")
+        for i in 0..l.len() {
+            if l[i] == v { return a.complain(kind, "This list is already here") }
+        }
+        l.push(v.clone())
+        ops = list_edit("lists.blocklists", l)
+    } else {
+        if !is_rule(v) { return a.complain(kind, "Write a domain such as example.com") }
+        let full = "lists.$kind"
+        let l = a.cfg.list(full)
+        let known = false
+        for i in 0..l.len() {
+            if l[i] == v { known = true }
+        }
+        if !known { l.push(v.clone()) }
+        ops = list_edit(full, l)
+    }
+    a.done_clear = kind.clone()
+    a.edit(ops, "$v added", "")
+}
+
+pub fn App.complain(mut a: App, field: str, text: str) {
+    a.err_field = field.clone()
+    a.err_text = text.clone()
+}
+
+/// The error under a field, when it is the one that is wrong.
+pub fn App.error_at(a: App, field: str) -> str {
+    if a.err_field != field { return "" }
+    "<p class=\"err at\" role=\"alert\">${esc(a.err_text)}</p>"
+}
+
+priv fn App.set_theme(mut a: App, key: str, value: str) {
+    if a.waiting() { return }
+    if !a.cfg.loaded { return }
+    for i in 0..a.cfg.keys.len() {
+        if a.cfg.keys[i] == key { a.cfg.values[i] = value.clone() }
+    }
+    a.cmd("paint", a.theme(), a.cfg.get("dashboard.accent"))
+    a.edit("set $key $value\n", "", "")
+}
+
+pub fn App.theme(a: App) -> str {
+    let t = a.cfg.get("dashboard.theme")
+    if t == "auto" { return if (a.flags & FLAG_PREFERS_LIGHT) != 0 { "light" } else { "dark" } }
+    if t == "light" { "light" } else { "dark" }
+}
+
+priv fn App.route(mut a: App, hash: str) {
+    let p = if hash.starts_with("#") { hash[1..hash.len()].clone() } else { hash.clone() }
+    let parts = p.split("/")
+    let page = parts[0].clone()
+    let was_picked = a.picked
+    let old = a.page.clone()
+    let old_pic = a.pic.clone()
+    // `#clients...` is the old address of the Devices page.
+    a.page = match page { "clients" | "devices" => "devices", "log" => "log", "insights" => "insights", "upstreams" => "upstreams", "cache" => "cache", "rules" => "rules", "settings" => "settings", _ => "overview" }
+    if a.page == "insights" && parts.len() > 1 {
+        a.pic = match parts[1] { "heat" => "heat", "flow" => "flow", "times" => "times", "memory" => "memory", _ => "traffic" }
+    }
+    a.pop = ""
+    a.err_field = ""
+    a.cmd("tip", "", "")
+    a.picked = a.page == "devices" && parts.len() > 1
+    if a.picked && a.sel != parts[1] {
+        a.sel = parts[1].clone()
+        a.open_dev = .None
+        a.rules_open = false
+    }
+    if a.page == "devices" { a.devices_route() }
+    a.up_edit = ""
+    if old != a.page && a.page != "devices" { a.draft = false }
+    if a.narrow() && old == a.page && was_picked != a.picked { a.cmd("scroll", "0", "") }
+    a.entering = old != a.page || old_pic != a.pic
+    a.cache_ticks = 0
+    a.cache_sel = .None
+    a.open_row = 0
+    let title = match a.page { "devices" => "Devices", "log" => "Log", "insights" => "Insights", "upstreams" => "Upstreams", "cache" => "Cache", "rules" => "Rules", "settings" => "Settings", _ => "Overview" }
+    a.cmd("title", "$title, hemux", "")
+    if old != a.page {
+        a.cmd("scroll", "0", "")
+        // A new device from a client: its name is what is left to type.
+        a.cmd("focus", if a.draft { "[data-set=\"dev.draft-name\"]" } else { "#main" }, "")
+    }
+    // The page was drawn anew, so the chosen tab gets the focus back.
+    if old == a.page && old_pic != a.pic { a.cmd("focus", "[role=\"tab\"][href=\"#insights/${a.pic}\"]", "") }
+    a.fetch()
+}
+
+priv fn App.click(mut a: App, act: str, arg: str) {
+    let keep_pop = act == "pause-menu" || act == "cache-one" || act == "up-menu" || act == "others" || act == "dash-off" || act == "clear-stats"
+    if !keep_pop && act != "" { a.pop = "" }
+    match act {
+        "outside" | "close-pop" => { a.pop = "" }
+        "collapse" => {
+            let on = !a.collapsed()
+            a.save_menu(on)
+        }
+        "menu-save" => a.save_menu(arg == "true"),
+        "mode" => {
+            if a.cfg.get("upstream.mode") != arg {
+                a.set_key("upstream.mode", arg, if arg == "recursive" { "hemux now asks the root servers itself" } else { "hemux forwards to your upstreams again" })
+            }
+        }
+        "theme-flip" => a.set_theme("dashboard.theme", if a.theme() == "dark" { "light" } else { "dark" }),
+        "theme" => a.set_theme("dashboard.theme", arg),
+        "scheme" => a.set_theme("dashboard.accent", arg),
+        "logout" => a.sign_out(),
+        "pause-menu" => { a.pop = "pause" }
+        "pause" => a.request("pause", "POST", "/action", "pause=$arg"),
+        "resume" => a.request("resume", "POST", "/action", "resume"),
+        "block" => a.rule(arg, true),
+        "allow" => a.rule(arg, false),
+        "client" => a.cmd("hash", "devices/$arg", ""),
+        "client-log" => a.show_in_log(arg),
+        "make-dev" => a.make_device(arg),
+        "drop-dev" => a.drop_device(),
+        "drop-draft" => {
+            a.draft = false
+            a.err_field = ""
+            a.sync_dev()
+            a.cmd("focus", "#main", "")
+        }
+        "dev-aaaa" => a.device_change("dev.aaaa", arg),
+        "span" => {
+            a.set_span(arg)
+            a.fetch()
+        }
+        "toggle-rules" => { a.rules_open = !a.rules_open }
+        // A part of the stream: the log with that result.
+        "kind-log" => {
+            a.filter = ""
+            a.result = match arg { "up" => "upstream", "local" => "override", "cache" => "cache", _ => "blocked" }
+            a.who = ""
+            a.cmd("hash", "log", "")
+        }
+        "rtq" => { a.rtq = if arg == "p50" { "p50" } else { "p99" } }
+        "up-menu" => {
+            a.pop = "up"
+            a.up_sel = arg.clone()
+        }
+        "others" => {
+            a.pop = "others"
+            a.others = arg.clone()
+        }
+        "up-edit" => {
+            a.up_edit = a.up_sel.clone()
+            a.cmd("focus", "[data-add=\"up-edit\"] input", "")
+        }
+        "up-cancel" => { a.up_edit = "" }
+        "up-move" => a.up_move(arg),
+        "up-drop" => a.up_drop(arg),
+        "cache-table" => { a.cache_as_table = !a.cache_as_table }
+        "day-mode" => { a.day_traffic = arg == "traffic" }
+        "find" => {
+            a.filter = arg.clone()
+            a.result = ""
+            a.who = ""
+            a.cmd("hash", "log", "")
+        }
+        "fr" => { a.result = arg.clone() }
+        "clear-filter" => {
+            a.filter = ""
+            a.result = ""
+            a.who = ""
+            a.cmd("val", "#fq", "")
+        }
+        "freeze" => {
+            a.frozen = !a.frozen
+            if !a.frozen { a.shown = a.log_at }
+        }
+        "log-catch" => {
+            a.shown = a.log_at
+            a.cmd("scroll", "0", "")
+        }
+        "log-on" => a.set_key("dashboard.log_size", "500", "The log keeps the last 500 queries"),
+        "row-open" => {
+            let seq = std.num.parse_u64(arg) catch { _ => 0 }
+            a.open_row = if a.open_row == seq { 0 } else { seq }
+        }
+        "as-table" => { a.as_table = !a.as_table }
+        "heat-of" => { a.heat_blocked = arg == "b" }
+        "traffic-of" => { a.traffic_of = arg.clone() }
+        "cache-by" => { a.cache_domains = arg == "domain" }
+        "cache-one" => {
+            a.pop = "cache"
+            a.cache_sel = .Some(std.num.parse_u64(arg) catch { _ => 0 })
+            a.cmd("tip", "", "")
+        }
+        "cache-drop" => {
+            let i = std.num.parse_u64(arg) catch { _ => return }
+            if i >= a.cache.len() { return }
+            let name = a.cache[i].name.clone()
+            a.popped = name.clone()
+            a.request("cache-drop", "POST", "/action", "flush-cache=$name")
+            a.done_toast = "$name removed from the cache"
+        }
+        "cache-all" => {
+            a.done_toast = "${a.cache_total} entries removed"
+            a.popped = "*"
+            a.request("cache-drop", "POST", "/action", "flush-cache")
+        }
+        "remove" => {
+            for i in 0..arg.len() {
+                if arg.byte(i) == '|' {
+                    a.remove_entry(arg[0..i].clone(), arg[i + 1..arg.len()].clone())
+                    break
+                }
+            }
+        }
+        "refresh" => {
+            a.updating = .Some(a.data_now)
+            a.update_poll = 0
+            a.request("refresh", "POST", "/action", "refresh-lists")
+        }
+        "clear-stats" => { a.pop = "clear" }
+        "clear-yes" => a.request("clear", "POST", "/action", "clear-stats"),
+        "dash-off" => { a.pop = "dashoff" }
+        "dash-off-yes" => a.edit("set dashboard.enabled false\n", "", ""),
+        "toml-reset" => {
+            a.toml_edit = .None
+            a.toml_err = ""
+            a.cmd("val", "#toml", a.cfg.toml)
+        }
+        "toml-save" => {
+            if a.waiting() || a.edit_busy { return }
+            let text = if a.toml_edit is .Some(t) { t.clone() } else { a.cfg.toml.clone() }
+            a.edit_busy = true
+            a.done_toast = "Saved"
+            a.done_undo = ""
+            a.field = "save"
+            a.sent_toml = text.clone()
+            let hash = if a.toml_edit is .Some(_) { a.toml_hash.clone() } else { a.cfg.hash.clone() }
+            a.request("save", "POST", "/config", "hash $hash\n$text")
+        }
+        "try-yes" => a.request("keep", "POST", "/confirm", "keep"),
+        "try-no" => a.request("undo", "POST", "/confirm", "undo"),
+        "undo" => {
+            let n = std.num.parse_u64(arg) catch { _ => return }
+            a.undo_change(n)
+            a.cmd("focus", "#main", "")
+        }
+        _ => {}
+    }
+}
+
+pub fn App.collapsed(a: App) -> bool { a.menu ?? a.cfg.flag("dashboard.menu_collapsed") }
+
+/// The menu changes at once. It is saved after a running save, and not while a change waits for
+/// its confirm.
+priv fn App.save_menu(mut a: App, on: bool) {
+    a.menu = .Some(on)
+    if a.confirm_s > 0 || !a.cfg.loaded { return }
+    if a.edit_busy {
+        if a.held.len() < HELD_MAX { a.held.push(Held { kind: "click", target: "menu-save", value: "$on" }) }
+        return
+    }
+    a.edit("set dashboard.menu_collapsed $on\n", "", "")
+}
+
+priv fn App.change(mut a: App, target: str, value: str) {
+    if target == "log-size" {
+        let toast = if value == "0" { "The log is off and its memory is free" } else { "The log keeps the last ${n0(std.num.parse_u64(value) catch { _ => 0 })} queries" }
+        a.set_key("dashboard.log_size", value, toast)
+        return
+    }
+    if target == "log-client" { return a.filter_client(value) }
+    if target.starts_with("dev.") { return a.device_change(target, value) }
+    if !target.contains(".") { return }
+    if a.waiting() {
+        a.cmd("val", "[data-set=\"$target\"]", a.cfg.get(target))
+        return
+    }
+    if target == "dashboard.show_local" || target == "server.filter_aaaa" || target == "upstream.dnssec" || target == "blocking.enabled" || target == "cache.serve_stale" {
+        let on = value == "1"
+        let text = match target {
+            "dashboard.show_local" => if on { "Local answers are shown" } else { "Local answers are left out" },
+            "server.filter_aaaa" => if on { "IPv6 addresses are hidden" } else { "IPv6 addresses are shown" },
+            "upstream.dnssec" => if on { "DNSSEC checks are on, the cache was emptied" } else { "DNSSEC checks are off, the cache was emptied" },
+            "cache.serve_stale" => if on { "Expired answers are given while a new one is fetched" } else { "Expired answers are not given any more" },
+            _ => if on { "Blocking is on" } else { "Blocking is off until you turn it on" },
+        }
+        a.set_key(target, "$on", text)
+        return
+    }
+    let v = value.trim()
+    if v == a.cfg.get(target) { return }
+    a.err_field = ""
+    let why = check_setting(target, v)
+    if why != "" {
+        a.complain(target, "$why. Nothing changed.")
+        return
+    }
+    a.set_key(target, v, "Saved")
+}
+
+/// Takes back change `n`, only while the config is still what that change made it.
+fn App.undo_change(mut a: App, n: u64) {
+    let entry = if n >= a.undo_base && n - a.undo_base < a.undos.len() { a.undos[n - a.undo_base].clone() } else { "" }
+    let prefix = "${a.cfg.hash}\n"
+    if !entry.starts_with(prefix) {
+        a.toast("Something changed since. Nothing was undone.", "")
+        return
+    }
+    if a.waiting() { return }
+    let ops = entry[prefix.len()..entry.len()].clone()
+    a.field = "undo"
+    if ops.starts_with("toml\n") { a.write_config(a.cfg.hash.clone(), ops[5..ops.len()].clone(), "undo", "") } else { a.edit(ops, "", "") }
+}
+
+/// Whether the event changes the config, so it has to wait while another change is being saved.
+priv fn holds(kind: str, target: str) -> bool {
+    if kind == "change" { return target != "log-client" && !target.starts_with("dev.draft") }
+    if kind == "submit" { return target != "login" }
+    if kind != "click" { return false }
+    let acts: Vec<str> = ["block", "allow", "remove", "dev-aaaa", "drop-dev", "mode", "up-move", "up-drop", "theme", "theme-flip", "scheme", "log-on", "dash-off-yes", "toml-save", "toml-reset", "undo"]
+    acts.contains(target)
+}
+
+/// Whether a change cannot wait for the running save: that one may give the devices other places,
+/// or this one means what is on the page right now.
+priv fn App.refuses(a: App, kind: str, target: str) -> bool {
+    let moving = a.field == "save" || a.field == "undo" || a.done_undo.starts_with("toml\n")
+    let now: Vec<str> = ["drop-dev", "up-move", "up-drop", "toml-save", "toml-reset", "undo"]
+    // `up-edit` names its server by place, which the running save may change.
+    moving || a.held.len() >= HELD_MAX || (kind == "click" && now.contains(target)) || (kind == "submit" && target == "up-edit")
+}
+
+priv fn App.hold(mut a: App, kind: str, target: str, value: str) {
+    let of_device = target.starts_with("dev.") || target.starts_with("dev-") || (target == "remove" && value.starts_with("dev-"))
+    let dev: Option<u64> = .None
+    if of_device && target != "dev-new" { dev = a.open_dev }
+    a.held.push(Held { kind: kind.clone(), target: target.clone(), value: value.clone(), dev })
+}
+
+priv fn App.run(mut a: App, kind: str, target: str, text: str) {
+    match kind {
+        "click" => a.click(target, text),
+        "change" => a.change(target, text),
+        _ => a.submit(target, text),
+    }
+}
+
+/// Runs the held changes against the saved config, until one of them has to be saved first.
+priv fn App.replay(mut a: App) {
+    let queue = std.mem.take(mut a.held)
+    for h in move queue {
+        if a.edit_busy {
+            a.held.push(move h)
+            continue
+        }
+        if h.dev is .Some(i) {
+            let open = a.open_dev
+            a.open_dev = .Some(i)
+            a.run(h.kind, h.target, h.value)
+            a.open_dev = open
+        } else {
+            a.run(h.kind, h.target, h.value)
+        }
+    }
+}
+
+/// A save failed: the changes that waited for it are not made, and their fields show what is saved.
+priv fn App.drop_held(mut a: App) {
+    if a.held.len() == 0 { return }
+    for h in move std.mem.take(mut a.held) {
+        if h.kind == "change" { a.show_saved(h.target, h.dev) }
+    }
+    a.toast("Your next change was not made either.", "")
+}
+
+/// Puts the saved value back into a text field; `dev` is the device it belongs to.
+priv fn App.show_saved(mut a: App, target: str, dev: Option<u64>) {
+    if target == "log-size" { return }
+    let saved = a.cfg.get(target)
+    if target.starts_with("dev.") {
+        // The field on the page is that of the open device, which may be another one by now.
+        let .Some(d) = dev else { return }
+        if dev != a.open_dev || d >= a.cfg.devices.len() { return }
+        saved = if target == "dev.name" { a.cfg.devices[d].name.clone() } else if target == "dev.from" { joined(a.cfg.devices[d].from) } else { return }
+    }
+    a.cmd("val", "[data-set=\"$target\"]", saved)
+}
+
+priv fn App.submit(mut a: App, target: str, text: str) {
+    let p = text.split("\n")
+    let first = if p.len() > 0 { p[0].trim() } else { "" }
+    if target == "login" {
+        a.request("login", "POST", "/login", if p.len() > 0 { p[0] } else { "" })
+    } else if target == "dev-new" {
+        a.save_draft(first, if p.len() > 1 { p[1].trim() } else { "" })
+    } else if target.starts_with("up-") {
+        a.submit_up(target, first)
+    } else {
+        a.add_entry(target, first, if p.len() > 1 { p[1].trim() } else { "" })
+    }
+}
+
+/// The answer to request `tag`.
+priv fn App.answer(mut a: App, tag: str, status: u64, body: [u8]) {
+    if tag.contains("~") {
+        let p = tag.split("~")
+        if p[1] == "${a.session}" { a.answered(p[0], status, body) }
+        return
+    }
+    a.answered(tag, status, body)
+}
+
+priv fn App.answered(mut a: App, tag: str, status: u64, body: [u8]) {
+    let poll = tag.starts_with("data.")
+    // The answer of a poll that was given up at a logout.
+    if poll && tag != "data.${a.flight}" { return }
+    if status == 401 && tag != "login" {
+        if a.logged_in { a.login_err = "Log in again: hemux restarted or the password changed." }
+        a.sign_out()
+        return
+    }
+    if poll {
+        a.flight = 0
+        // A 200 that cannot be read is a missed answer too.
+        let got = status == 200 && a.take_data(body)
+        if got {
+            a.misses = 0
+        } else {
+            // 408 is the loader's word for no answer in 10 s: no hiccup.
+            a.misses += if status == 408 { 2 } else { 1 }
+        }
+        if a.again { a.fetch() } else { a.cmd("timer", "poll", if got && a.behind() { "1" } else { "2000" }) }
+        return
+    }
+    match tag {
+        "login" => {
+            if status == 200 {
+                a.cmd("token", utf8_or_marks(body).trim(), "")
+                a.signed_in()
+            } else {
+                a.login_err = if status == 429 { "Too many tries. Wait a minute." } else if status == 401 { "Wrong password." } else { "hemux did not answer." }
+                a.cmd("focus", "#pw", "")
+            }
+        }
+        "cache" => {
+            if status == 200 { a.take_cache(body) }
+        }
+        "cfg" => {
+            if status == 200 { a.take_config(utf8_or_marks(body)) } else { a.cmd("timer", "cfg", "2000") }
+        }
+        "edit" | "save" | "keep" | "undo" => a.edited(tag, status, utf8_or_marks(body)),
+        _ => a.acted(tag, status, utf8_or_marks(body)),
+    }
+}
+
+priv fn App.behind(a: App) -> bool {
+    (a.page == "log" || a.page == "devices") && a.more
+}
+
+priv fn App.take_config(mut a: App, body: str) {
+    let (cfg, confirm, url) = parse_config(body)
+    if a.cfg.loaded && device_list(a.cfg) != device_list(cfg) {
+        a.stale = true
+        a.stale_at = a.polls
+        for i in 0..a.clients.len() { a.clients[i].dev = 255 }
+    }
+    a.cfg = move cfg
+    a.menu = .None
+    if confirm > 0 {
+        a.confirm_s = confirm
+        if url != "" { a.cmd("go", url, "") }
+    }
+    a.cmd("paint", a.theme(), a.cfg.get("dashboard.accent"))
+}
+
+priv fn App.edited(mut a: App, tag: str, status: u64, body: str) {
+    a.edit_busy = false
+    let field = std.mem.take(mut a.field)
+    let clear = std.mem.take(mut a.done_clear)
+    let toast = std.mem.take(mut a.done_toast)
+    let undo = std.mem.take(mut a.done_undo)
+    if status != 200 {
+        let why = if body == "" { "hemux did not answer. Nothing changed." } else { body.trim() }
+        let moved = status == 409 && why.contains("changed since")
+        if tag == "save" {
+            a.toml_err = if moved { "The file changed since you began editing, so nothing was saved. \"Undo my edits\" loads it as it is now and drops what you typed." } else { why.clone() }
+        } else if field == "undo" {
+            a.toast(if moved { "Something changed since. Nothing was undone." } else { why }, "")
+        } else if field != "" && status == 400 {
+            a.complain(field, why)
+        } else {
+            a.toast(why, "")
+        }
+        // The file may have changed under this page.
+        if status == 409 { a.request("cfg", "GET", "/config", "") }
+        if tag == "edit" || tag == "save" { a.drop_held() }
+        return
+    }
+    // Text typed while the save was under way stays.
+    let typed = if a.toml_edit is .Some(t) { t != a.sent_toml } else { false }
+    if tag == "save" && !typed {
+        a.toml_edit = .None
+        a.toml_err = ""
+    }
+    let before = a.confirm_s
+    a.err_field = ""
+    a.take_config(body)
+    if field == "dev.draft" { a.draft_saved() }
+    if field == "up-edit" { a.up_edit = "" }
+    // A removed device is brought back by writing the old file, which only works while it is unchanged.
+    if undo != "" { undo = "${a.cfg.hash}\n$undo" }
+    if tag == "save" {
+        // What was typed meanwhile now builds on the saved file.
+        if typed { a.toml_hash = a.cfg.hash.clone() } else { a.cmd("val", "#toml", a.cfg.toml) }
+    }
+    if clear != "" { a.cmd("val", "[data-add=\"$clear\"] input", "") }
+    if tag == "keep" || tag == "undo" {
+        a.confirm_s = 0
+        a.toast(if tag == "keep" { "Kept and saved to the config file" } else { "Back to the old settings" }, "")
+    } else if a.confirm_s > before {
+        a.confirm_what = if tag == "save" { "The new config file is in use" } else if toast == "Saved" { "The new setting is in use" } else { toast.clone() }
+        a.cmd("focus", "[data-act=\"try-yes\"]", "")
+    } else if toast != "" {
+        a.toast(toast, undo)
+    }
+    if a.cfg.get("dashboard.enabled") == "false" {
+        a.sign_out()
+        return
+    }
+    if tag == "edit" || tag == "save" { a.replay() }
+    a.fetch()
+}
+
+priv fn App.acted(mut a: App, tag: str, status: u64, body: str) {
+    let toast = if tag == "cache-drop" { std.mem.take(mut a.done_toast) } else { "" }
+    if status != 200 {
+        a.popped = ""
+        if tag == "refresh" { a.updating = .None }
+        a.toast(if body == "" { "hemux did not answer." } else { body.trim() }, "")
+        return
+    }
+    match tag {
+        "refresh" => { a.update_poll = a.polls }
+        "pause" => a.toast("Blocking paused for the whole network", ""),
+        "resume" => {
+            a.paused_s = 0
+            a.toast("Blocking is on", "")
+        }
+        "clear" => {
+            a.clients.clear()
+            a.ctop.clear()
+            a.spans = no_spans()
+            a.since = Count {}
+            a.sel = ""
+            a.who = ""
+            a.seen = Map.new()
+            a.grown = Map.new()
+            a.rate = 0.0
+            a.totals.clear()
+            a.toast("Statistics start from zero", "")
+        }
+        "cache-drop" => {
+            a.toast(toast, "")
+            a.cache_ticks = 0
+        }
+        _ => {}
+    }
+    a.fetch()
+}
+
+/// Says how an update ended, from the first list table hemux sent after taking it.
+fn App.settle_update(mut a: App) {
+    let .Some(since) = a.updating else { return }
+    if a.update_poll == 0 || a.polls <= a.update_poll { return }
+    if a.info is .Some(i) && i.refresh != "" { return }
+    let late = false
+    for i in 0..a.lists.len() {
+        if !a.lists[i].source.starts_with("/") && a.lists[i].at < since { late = true }
+    }
+    a.updating = .None
+    a.toast(if late { "Not every list could be downloaded. hemux tries again later." } else { "Lists updated" }, "")
+}
+
+fn App.take_data(mut a: App, body: [u8]) -> bool {
+    let d = decode(body)
+    if !d.ok || d.info.is_none() { return false }
+    // A machine with no clock yet is in 1970; the charts count a week back from now.
+    a.data_now = std.num.max(d.now, 700_000_000)
+    let was_confirming = a.confirm_s > 0
+    let had_clients = a.has_clients()
+    // Before the log: its moving cells look up each query's client.
+    if std.mem.replace(mut d.clients, .None) is .Some(v) {
+        // One poll runs at a time, so this answer is that of poll `polls`.
+        if !a.stale || a.polls > a.stale_at {
+            a.clients = move v
+            a.stale = false
+        }
+    }
+    if std.mem.replace(mut d.ctop, .None) is .Some(v) {
+        a.ctop = move v
+        a.ctop_for = a.asked.clone()
+    }
+    if std.mem.replace(mut d.info, .None) is .Some(i) {
+        // A restart: its log starts again.
+        if i.log_seq < a.log_at || i.log_size == 0 {
+            a.rows.clear()
+            a.log_at = 0
+            a.shown = 0
+        }
+        a.paused_s = i.paused_s
+        a.confirm_s = i.confirm_s
+        a.info = .Some(move i)
+    }
+    if was_confirming && a.confirm_s == 0 {
+        a.toast("Back to the old settings", "")
+        a.request("cfg", "GET", "/config", "")
+    }
+    if std.mem.replace(mut d.ups, .None) is .Some(v) {
+        let moved = !a.ups.is_empty() && a.ups.len() != v.len()
+        for i in 0..std.num.min(a.ups.len(), v.len()) {
+            if a.ups[i].url != v[i].url { moved = true }
+        }
+        a.ups = move v
+        if moved {
+            // Log rows name their upstream by its place: read them again.
+            a.rows.clear()
+            a.log_at = 0
+            a.shown = 0
+            a.log_full = false
+            d.log = .None
+        }
+    }
+    if std.mem.replace(mut d.heat, .None) is .Some(v) { a.heat = move v }
+    if std.mem.replace(mut d.events, .None) is .Some(v) { a.events = move v }
+    if std.mem.replace(mut d.lists, .None) is .Some(v) {
+        a.lists = move v
+        a.settle_update()
+    }
+    if std.mem.replace(mut d.since, .None) is .Some(v) {
+        a.take_rate(v.q, v.own)
+        a.since = move v
+    }
+    a.take_spans(std.mem.replace(mut d.spans, []))
+    if std.mem.replace(mut d.log, .None) is .Some(v) { a.take_log(move v) }
+    a.settle_clients(had_clients)
+    true
+}
+
+priv fn App.take_log(mut a: App, move v: Vec<Row>) {
+    a.more = v.len() == 256
+    let first_load = a.log_at == 0
+    let fresh: Vec<u64> = []
+    for r in move v {
+        if r.seq <= a.log_at { continue }
+        a.log_at = r.seq
+        if !first_load { fresh.push(a.rows.len()) }
+        a.rows.push(move r)
+    }
+    if a.page == "overview" && !a.calm() { a.stream_cells(fresh) }
+    let most = std.num.max(a.log_size(), LOG_ROWS_OVERVIEW)
+    if a.rows.len() > most {
+        let drop = a.rows.len() - most
+        let kept: Vec<Row> = Vec.with_capacity(most)
+        for r in move std.mem.take(mut a.rows) {
+            if drop > 0 {
+                drop -= 1
+                continue
+            }
+            kept.push(move r)
+        }
+        a.rows = move kept
+    }
+}
+
+/// Keeps every table that came, so that a span chosen again is drawn at once.
+fn App.take_spans(mut a: App, move v: Vec<SpanData>) {
+    let k: u64 = 0
+    for d in move v {
+        if d.count_at != 0 {
+            a.spans[k].count = move d.count
+            a.spans[k].count_at = d.count_at
+        }
+        if d.bands_at != 0 {
+            a.spans[k].bands = move d.bands
+            a.spans[k].bands_at = d.bands_at
+        }
+        if d.rt_at != 0 {
+            a.spans[k].rt = move d.rt
+            a.spans[k].rt_at = d.rt_at
+        }
+        if d.sum_at != 0 {
+            a.spans[k].sum = move d.sum
+            a.spans[k].sum_at = d.sum_at
+        }
+        if d.names_at != 0 && a.asked_map {
+            if k == a.span_of("traffic") { a.take_growth(k, d.names) }
+            a.spans[k].map = move d.names
+            a.spans[k].map_at = d.names_at
+        } else if d.names_at != 0 {
+            a.spans[k].names = move d.names
+            a.spans[k].names_at = d.names_at
+        }
+        if d.who_at != 0 {
+            a.spans[k].who = move d.who
+            a.spans[k].who_at = d.who_at
+        }
+        k += 1
+    }
+}
+
+/// Queries per second over the last 10 s, from how `total` grew between polls.
+fn App.take_rate(mut a: App, q: u64, own: u64) {
+    let at = a.data_now
+    let n = a.totals.len()
+    // A restart or clear-stats, or a gap (a hidden tab, another page): measured anew.
+    if n > 0 {
+        let (last_at, last_q, _) = a.totals[n - 1]
+        if q < last_q || at < last_at || at > last_at + 8000 { a.totals.clear() }
+    }
+    a.totals.push((at, q, own))
+    let keep: Vec<(u64, u64, u64)> = []
+    for i in 0..a.totals.len() {
+        if i + 1 < a.totals.len() && a.totals[i + 1].0 + 10_000 <= at { continue }
+        keep.push(a.totals[i])
+    }
+    a.totals = move keep
+    let (from, was, own_was) = a.totals[0]
+    // Two polls in the same moment would make any count look like a burst.
+    let per = if at < from + 1000 { 0.0 } else { 1000.0 / (at - from).to_f64() }
+    a.rate = (q - was).to_f64() * per
+    a.own_rate = own.saturating_sub(own_was).to_f64() * per
+}
+
+pub fn App.shown_rate(a: App) -> f64 {
+    if !a.show_local() { std.f64.max(0.0, a.rate - a.own_rate) } else { a.rate }
+}
+
+/// Which names of the traffic map grew, before the old ones of span `k` are replaced.
+priv fn App.take_growth(mut a: App, k: u64, v: Vec<Name>) {
+    let fade = a.data_now > a.grown_at + 20_000
+    if fade {
+        a.grown_at = a.data_now
+        let halved: std.Map<str, u64> = Map.new()
+        for i in 0..a.spans[k].map.len() {
+            let n = a.grown.lookup(a.spans[k].map[i].name) ?? 0
+            if n > 1 { halved.insert(a.spans[k].map[i].name.clone(), n / 2) }
+        }
+        a.grown = move halved
+    }
+    // Growth counts only for names in both.
+    for i in 0..v.len() {
+        if a.seen.lookup(v[i].name) is .Some(old) {
+            if v[i].count > old { a.grown.insert(v[i].name.clone(), (a.grown.lookup(v[i].name) ?? 0) + v[i].count - old) }
+        }
+    }
+    let seen: std.Map<str, u64> = Map.new()
+    for i in 0..v.len() { seen.insert(v[i].name.clone(), v[i].count) }
+    a.seen = move seen
+}
+
+fn App.take_cache(mut a: App, body: [u8]) {
+    let d = decode(body)
+    // A part that does not follow the last one is of a reading that was started again.
+    if !d.ok || a.page != "cache" || d.from != a.cache_next.len() { return }
+    a.cache_total = d.total
+    a.cache_max = d.max
+    let got: u64 = 0
+    if std.mem.replace(mut d.cache, .None) is .Some(v) {
+        got = v.len()
+        for c in move v {
+            if a.cache_next.len() < CACHE_CELLS { a.cache_next.push(move c) }
+        }
+    }
+    let next = d.from + got
+    if got > 0 && next < d.total && a.cache_next.len() < CACHE_CELLS {
+        a.request("cache", "GET", "/cache?from=$next", "")
+        return
+    }
+    a.cache = std.mem.take(mut a.cache_next)
+    a.popped = ""
+}
+
+priv fn App.second(mut a: App) {
+    if a.paused_s > 0 {
+        a.paused_s -= 1
+        if a.paused_s == 0 { a.toast("Blocking is on", "") }
+    }
+    if a.confirm_s > 1 { a.confirm_s -= 1 }
+}
+
+priv fn App.key(mut a: App, key: str, target: str) {
+    if key == "Escape" {
+        a.pop = ""
+        a.cmd("tip", "", "")
+        return
+    }
+    if target == "tab" {
+        let tabs = ["traffic", "heat", "flow", "times", "memory"]
+        for i in 0..tabs.len() {
+            if tabs[i] != a.pic { continue }
+            let n = if key == "ArrowRight" { (i + 1) % tabs.len() } else if key == "ArrowLeft" { (i + tabs.len() - 1) % tabs.len() } else { return }
+            a.cmd("hash", "insights/${tabs[n]}", "")
+            return
+        }
+    }
+    if target == "cachemap" { a.cache_key(key) }
+}
+
+pub fn App.render(mut a: App) {
+    if !a.logged_in {
+        a.cmd("root", "class", "add:locked")
+        a.cmd("html", "rail", "")
+        a.cmd("html", "tabbar", "")
+        a.cmd("html", "layer", "")
+        a.cmd("html", "bar", "")
+        a.cmd("html", "main", a.view_login())
+        return
+    }
+    a.cmd("root", "class", "remove:locked")
+    if a.cfg.loaded { a.cmd("root", "class", if a.collapsed() { "add:collapsed" } else { "remove:collapsed" }) }
+    a.cmd("root", "class", if a.confirm_s > 0 { "add:has-bar" } else { "remove:has-bar" })
+    // A page without its data yet stays as it is, so that nothing flashes empty.
+    let lost = a.lost()
+    if a.info is .Some(_) || lost {
+        // Always there, so the page under it is not built anew when it shows or goes.
+        let hide = if lost { "" } else { "hidden" }
+        let h = "<div class=\"notice\" role=\"alert\" $hide>${icon("warn")}<p><b>hemux does not answer.</b> What you see here is old.</p></div>"
+        if a.info is .Some(_) {
+            let body = match a.page {
+                "log" => a.view_log(),
+                "devices" => a.view_devices(),
+                "upstreams" => a.view_upstreams(),
+                "cache" => a.view_cache(),
+                "insights" => a.view_insights(),
+                "rules" => a.view_rules(),
+                "settings" => a.view_settings(),
+                _ => a.view_overview(),
+            }
+            h.push(body)
+        }
+        a.cmd(if a.entering { "fresh" } else { "html" }, "main", h)
+        if a.info is .Some(_) { a.entering = false }
+    }
+    a.cmd("html", "rail", a.view_rail())
+    a.cmd("html", "tabbar", a.view_tabbar())
+    a.cmd("html", "layer", a.view_pop())
+    a.cmd("html", "bar", a.view_bar())
+}
+
+/// One event from the loader: its kind, what it happened to, and a value.
+pub fn App.event(mut a: App, kind: str, target: str, value: [u8]) {
+    if kind == "http" {
+        let p = target.split(" ")
+        if p.len() == 2 { a.answer(p[0], std.num.parse_u64(p[1]) catch { _ => 0 }, value) }
+        a.render()
+        return
+    }
+    let text = utf8_or_marks(value)
+    match kind {
+        "start" => {
+            if target != "" { a.route(target) }
+            if text != "" { a.signed_in() } else { a.cmd("focus", "#pw", "") }
+            a.cmd("timer", "sec", "1000")
+        }
+        "hash" => a.route(target),
+        "timer" => {
+            if target == "poll" { a.fetch() }
+            if target == "cfg" && a.logged_in { a.request("cfg", "GET", "/config", "") }
+            if target == "sec" {
+                a.second()
+                a.cmd("timer", "sec", "1000")
+            }
+            // Only a countdown needs a new picture.
+            if !(target == "sec" && (a.paused_s > 0 || a.confirm_s > 0)) { return }
+        }
+        "visible" => a.fetch(),
+        "click" | "change" | "submit" => {
+            // Not drawn anew: a switch that waits stays as it was set.
+            let busy = a.edit_busy && holds(kind, target)
+            if busy && !a.refuses(kind, target) { return a.hold(kind, target, text) }
+            if busy {
+                if kind == "change" { a.show_saved(target, a.open_dev) }
+                a.toast("Still saving. Try again in a moment.", "")
+            } else {
+                a.run(kind, target, text)
+            }
+        }
+        "input" => {
+            if target == "fq" { a.filter = text.clone() }
+            if target == "toml" {
+                if a.toml_edit.is_none() { a.toml_hash = a.cfg.hash.clone() }
+                a.toml_edit = .Some(text.clone())
+                a.toml_err = ""
+                a.cmd("html", "hl", paint_toml(text))
+                return
+            }
+        }
+        "key" => a.key(target, text),
+        "resize" => {}
+        _ => return
+    }
+    a.render()
+}

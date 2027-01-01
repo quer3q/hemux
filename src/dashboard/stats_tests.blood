@@ -1,0 +1,240 @@
+namespace hemux
+
+priv fn wire(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for label in name.split(".") {
+        out.push(label.len().to_u8())
+        for i in 0..label.len() { out.push(label.byte(i)) }
+    }
+    out.push(0)
+    out
+}
+
+priv fn word_at(v: [u8], at: u64) -> u64 {
+    v[at].to_u64() | (v[at + 1].to_u64() << 8) | (v[at + 2].to_u64() << 16) | (v[at + 3].to_u64() << 24)
+}
+
+/// The answer to `tables` at `now`, with `ups` upstreams.
+priv fn data(mut s: Stats, now: u64, tables: str, ups: u64) -> std.bytes.Bytes {
+    s.roll(now)
+    let st = Status { now, listen: "" }
+    for _ in 0..ups { st.upstreams.push(UpstreamStatus { url: "", up: true, note: "" }) }
+    let out = std.bytes.Bytes.new()
+    encode_data(s, st, tables, .None, mut out)
+    out
+}
+
+/// The first record of `kind` in a names table that is the only one in `v`: its name and the
+/// counts upstream, cached, own, blocked.
+priv fn first_name(v: [u8], kind: u8) -> (Vec<u8>, u64, u64, u64, u64) {
+    let at: u64 = 20
+    while at < v.len && v[at] != kind { at += 76 }
+    let name: Vec<u8> = []
+    if at >= v.len { return (name, 0, 0, 0, 0) }
+    for i in 0..v[at + 2].to_u64() { name.push(v[at + 20 + i]) }
+    (name, word_at(v, at + 4), word_at(v, at + 8), word_at(v, at + 12), word_at(v, at + 16))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn count_without_heap(mut s: Stats, name: [u8]) {
+    s.query(1_000, name, 1, .Upstream, 1, 0, 40_000_000, 44, 131)
+    s.query(1_000, name, 28, .Blocked, 0, 0, 60_000, 44, 60)
+    s.upstream(1, true, 40_000_000, 175)
+    s.event(1_000, .Config, "Settings changed")
+    // Every step closes at once, and again after a quiet week.
+    s.query(3 * 86_400_000 + 5, name, 1, .Cache, 0, 0, 60_000, 44, 60)
+    s.query(11 * 86_400_000, name, 1, .Cache, 0, 0, 60_000, 44, 60)
+}
+
+test "counting and closing slots do not allocate" {
+    let s = Stats.new(0, 500)
+    assert s.log.len() == 500 * 128
+    let name = wire("a.very.long.label.indeed.that.goes.on.and.on.for.a.while.example.com")
+    // An upstream's history is made at its first answer.
+    s.upstream(1, true, 1000, 0)
+    count_without_heap(mut s, name)
+    let out = data(mut s, 11 * 86_400_000, "names.all", 0)
+    let (text, up, cached, _, _) = first_name(out.view_of(), 0)
+    assert text.len() == 56 && out.view_of()[21] == NAME_INEXACT && up == 1 && cached == 2
+    let (_, _, _, _, blocked) = first_name(out.view_of(), 1)
+    assert blocked == 1
+}
+
+/// Every slot of every span against the times of the queries themselves.
+priv fn spans_are_exact(mut s: Stats, times: Vec<u64>, now: u64) {
+    let out = data(mut s, now, "count.15m,count.1h,count.1d,count.1w,heat,total", 0)
+    let v = out.view_of()
+    let at: u64 = 12
+    for k in 0..=STATS_SPANS {
+        // The last round is `heat`: the quarter hours of a week.
+        let heat = k == STATS_SPANS
+        let n = if heat { STATS_QUARTERS } else { SPAN_SLOTS[k] }
+        let step = if heat { 900_000 } else { SPAN_MS[k] }
+        let size: u64 = if heat { 16 } else { 32 }
+        assert v[at] == (if heat { 4 } else { 15 }) && v[at + 1] == (if heat { 0 } else { k + 1 }).to_u8() && word_at(v, at + 4) == n * size
+        for j in 0..n {
+            let slot = now / step - (n - 1 - j)
+            let want: u64 = 0
+            for t in times {
+                if t / step == slot { want += 1 }
+            }
+            assert word_at(v, at + 8 + j * size) == want
+        }
+        at += 8 + n * size
+    }
+    assert v[at] == 21 && v[at + 1] == 5 && word_at(v, at + 8) == times.len()
+}
+
+test "every span is exact across folds, quiet gaps and reads without queries" {
+    let now: u64 = 1_800_000_000_123
+    let s = Stats.new(now, 0)
+    let times: Vec<u64> = []
+    let gaps: [u64; 12] = [3, 250, 999, 1001, 12_000, 70_000, 400, 950_000, 20, 8_000_000, 5, 30_000_000]
+    for i in 0..600u64 {
+        now += gaps[i % 12] + i
+        s.query(now, wire("x.test"), 1, .Cache, 0, 0, 1000, 44, 60)
+        times.push(now)
+        if i % 97 == 0 { spans_are_exact(mut s, times, now) }
+    }
+    spans_are_exact(mut s, times, now)
+    spans_are_exact(mut s, times, now + 4321)
+    spans_are_exact(mut s, times, now + 1_300_000)
+    spans_are_exact(mut s, times, now + 3 * 86_400_000)
+}
+
+priv fn span_sum(mut s: Stats, now: u64, span: str) -> u64 {
+    let out = data(mut s, now, "count.$span", 0)
+    let sum: u64 = 0
+    for j in 0..(out.len() - 20) / 32 { sum += word_at(out.view_of(), 20 + j * 32) }
+    sum
+}
+
+test "a clock that jumps by years traps nothing and keeps what it should" {
+    let s = Stats.new(1_800_000_000_000, 2)
+    s.query(1_800_000_000_500, wire("x.test"), 1, .Cache, 0, 0, 1000, 44, 60)
+    // Back to 1970: the slots go on from there.
+    s.query(1000, wire("x.test"), 1, .Cache, 0, 0, 1000, 44, 60)
+    assert s.log_len == 2 && span_sum(mut s, 1000, "15m") == 2 && span_sum(mut s, 1000, "1w") == 2
+    s.query(15_000, wire("x.test"), 1, .Cache, 0, 0, 1000, 44, 60)
+    assert span_sum(mut s, 15_000, "15m") == 3 && span_sum(mut s, 15_000, "1h") == 3
+    // Forward by a century: all of it is older than a week now, but still in the total.
+    s.query(5_000_000_000_000, wire("x.test"), 1, .Cache, 0, 0, 1000, 44, 60)
+    for span in ["15m", "1h", "1d", "1w"] { assert span_sum(mut s, 5_000_000_000_000, span) == 1 }
+    s.query(0, wire("x.test"), 1, .Cache, 0, 0, 1000, 44, 60)
+    let out = data(mut s, 0, "total", 0)
+    assert word_at(out.view_of(), 20) == 5 && span_sum(mut s, 0, "1w") == 2
+}
+
+test "a full name table loses no leader of an old bucket and no number changes its name" {
+    let t: u64 = 1_800_000_000_000
+    let s = Stats.new(t, 0)
+    for _ in 0..50u64 { s.query(t, wire("leader.example"), 1, .Upstream, 0, 0, 1000, 44, 60) }
+    // Two days later 20 times more new names than the table holds.
+    t += 2 * 86_400_000
+    for i in 0..20_000u64 {
+        t += 20
+        s.query(t, wire("n$i.example"), 1, .Cache, 0, 0, 1000, 44, 60)
+    }
+    // The use counts are those of the entries: no entry holds a place that could be given away.
+    let uses: Vec<u16> = Vec.filled(STATS_NAMES, 0u16)
+    for b in s.names {
+        for i in 0..b.sites.used { uses[b.sites.ids[i].to_u64()] += 1 }
+        for i in 0..b.blocked.used { uses[b.blocked.ids[i].to_u64()] += 1 }
+    }
+    for i in 0..STATS_NAMES { assert uses[i] == s.table.uses[i] }
+    for tables in ["names.1w", "names.all"] {
+        let out = data(mut s, t, tables, 0)
+        let (name, up, _, _, _) = first_name(out.view_of(), 0)
+        assert name.view_of() == std.bytes.of_str("leader.example").view_of() && up == 50
+    }
+}
+
+test "the history of an upstream follows it when a reload changes the order" {
+    let t: u64 = 1_800_000_000_000
+    let s = Stats.new(t, 3)
+    // Not at the start: the first slots have gone by.
+    s.roll(t + 50_000)
+    t += 50_000
+    for _ in 0..3u64 { s.upstream_at(t, 0, true, 1_000_000, 10) }
+    for _ in 0..5u64 { s.upstream_at(t, 1, true, 100_000_000, 10) }
+    s.query(t, wire("x.test"), 1, .Upstream, 1, 0, 1000, 44, 60)
+    s.query(t, wire("x.test"), 1, .Cache, 0, 0, 1000, 44, 60)
+    // The second one is now first, the first is gone, a new one came.
+    s.remap([1, std.u64.MAX])
+    assert s.log_record(1)[15] == 0 && s.log_record(2)[15] == 0
+    let out = data(mut s, t + 70_000, "sum.1h,ups", 2)
+    let v = out.view_of()
+    assert out.len() == 12 + 8 + 2 * 32 + 8 + 2 * 248
+    assert word_at(v, 20) == 1 && word_at(v, 36) == 5 && word_at(v, 40) > 85_000 && word_at(v, 40) < 115_000
+    for i in 0..32u64 { assert v[52 + i] == 0 }
+    // `ups`: queries, failures u64, latency.
+    assert word_at(v, 92) == 5 && word_at(v, 108) == 100_000 && word_at(v, 92 + 248) == 0
+    s.upstream_at(t + 70_000, 1, false, 0, 0)
+    let later = data(mut s, t + 70_000, "sum.15m", 2)
+    assert word_at(later.view_of(), 20 + 32 + 12) == 1 && word_at(later.view_of(), 20 + 12) == 0
+    s.remap([1])
+    assert s.log_record(1)[15] == GONE.to_u8()
+}
+
+priv fn client_asks(mut s: Stats, client: u64, name: str, outcome: Outcome, now: u64) {
+    s.query_from(now, wire(name), 1, outcome, 0, 0, 1000, 44, 60, 0, 0xFFFF_C0A8_0000 | client)
+}
+
+test "32 clients with 16 names each, and the least active makes room" {
+    let s = Stats.new(0, 2)
+    // Loopback and unknown clients take no place.
+    s.query_from(1, wire("x.test"), 1, .Cache, 0, 0, 1000, 44, 60, 0, 0xFFFF_7F00_0001)
+    s.query_from(1, wire("x.test"), 1, .Cache, 0, 0, 1000, 44, 60, 0, 1)
+    s.query(1, wire("x.test"), 1, .Cache, 0, 0, 1000, 44, 60)
+    let (_, _, _, _, none) = s.part_bytes()
+    assert s.clients.is_empty() && none == STATS_CLIENTS * 2
+    for c in 1..=32u64 {
+        for n in 0..40u64 {
+            client_asks(mut s, c, "site$n.example", .Upstream, c)
+            client_asks(mut s, c, "ad$n.example", .Blocked, c)
+        }
+    }
+    // Client 5 is the least active, client 6 the next.
+    s.clients[4].queries = 3
+    s.clients[5].queries = 4
+    let full = s.fixed_bytes()
+    assert s.clients.len() == STATS_CLIENTS
+    assert s.clients[0].queries == 80 && s.clients[0].blocked == 40 && s.clients[0].sites.used == STATS_CLIENT_TOP && s.clients[0].stops.used == STATS_CLIENT_TOP
+    for c in 33..300u64 { client_asks(mut s, c, "new.example", .Upstream, 100) }
+    assert s.clients.len() == STATS_CLIENTS && s.fixed_bytes() == full
+    // Only the place of the least active changed hands.
+    assert s.clients[4].lo == (0xFFFF_C0A8_0000 | 299) && s.clients[4].queries == 1 && s.clients[4].sites.used == 1 && s.clients[4].stops.used == 0
+    assert s.clients[5].lo == (0xFFFF_C0A8_0000 | 6) && s.clients[5].queries == 4
+    // The log record ends with the client: ::ffff:192.168.1.43.
+    let rec = s.log_record(s.log_seq)
+    assert rec[18] == 11 && rec[122] == 0xFF && rec[123] == 0xFF && rec[124] == 192 && rec[125] == 168 && rec[126] == 1 && rec[127] == 43
+    // /data: the flag, the clients with their devices, the tables of one.
+    let st = Status { now: 200, listen: "", client: .Some((0, 0xFFFF_C0A8_0000 | 1)) }
+    for _ in 0..32u64 { st.client_devices.push(7) }
+    let out = std.bytes.Bytes.new()
+    encode_data(s, st, "info,clients,ctop", .None, mut out)
+    let v = out.view_of()
+    assert out.len() == 12 + 8 + 264 + 8 + 32 * 40 + 8 + 32 * 64 && v[20 + 76] == 1
+    let first: u64 = 12 + 8 + 264 + 8
+    assert v[first - 8] == 13 && v[first + 10] == 0xFF && v[first + 12] == 192 && v[first + 15] == 1 && v[first + 16] == 80 && v[first + 20] == 40 && v[first + 32] == 7
+    assert v[first + 32 * 40] == 14
+    st.client = .Some((0, 5))
+    encode_data(s, st, "ctop", .None, mut out)
+    assert out.len() == 12 + 8
+    // Per span: the newcomer has its own numbers, not those of the client whose place it took.
+    encode_data(s, st, "who.15m,who.all", .None, mut out)
+    let w = out.view_of()
+    assert out.len() == 12 + 2 * (8 + 32 * 32) && w[12] == 20 && w[13] == 1 && w[20 + 32 * 32 + 1] == 5
+    let met: u64 = 0
+    for i in 0..32u64 {
+        let r = w[20 + i * 32..52 + i * 32]
+        if r[14] == 1 && r[15] == 43 {
+            met += 1
+            assert word_at(r, 16) == 1 && word_at(r, 28) == 0
+        }
+        if r[14] == 0 && r[15] == 1 { assert word_at(r, 16) == 40 && word_at(r, 28) == 40 && r[10] == 0xFF && r[12] == 192 }
+    }
+    assert met == 1
+    s.clear(300)
+    assert s.clients.is_empty()
+}

@@ -1,0 +1,164 @@
+namespace hemux
+
+/// The wire form of a name written with dots, in lowercase; `\1` in `text` is the byte 1, `\200` the byte 200.
+priv fn wire_name(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if text == "." { return [0] }
+    for label in text.split(".") {
+        let bytes: Vec<u8> = if label == "\\1" { [1] } else if label == "\\200" { [200] } else { std.bytes.of_str(std.text.ascii_lower_str(label)) }
+        out.push(bytes.len().to_u8())
+        out.push_bytes(bytes)
+    }
+    out.push(0)
+    out
+}
+
+// The key of RFC 4034 5.4: flags 256, protocol 3, algorithm 5.
+priv const RFC_KEY: str = "0100030501039e8a247418e318903b215a848acfd5f37f026bd4062db26c774c690968d5d56df8bfda91e6f36d9a279888f41333357c5e6029990d10fdf5663062a512763326980a615ddbf17a05ddfcce7e5fb3abcca05a31b0957452d4521e83870789063115bf97f6c308ccf57cdc9ce7fe10f6ed1bd0cc0660038c50dcdb0feb963c2f17"
+
+test "key tag and DS digest of the key in RFC 4034 5.4 and RFC 4509 2.3" {
+    let key = std.enc.hex_decode_vec(RFC_KEY)?
+    assert key_tag(key) == 60485
+    let ds = std.enc.hex_decode_vec("ec450502d4b7d520e7bb5f0f67674a0cceb1e3e0614b93c4f9e99b8383f6a1e4469da50a")?
+    assert ds_matches(wire_name("dskey.example.com"), key, ds)
+    assert !ds_matches(wire_name("other.example.com"), key, ds)
+    // A changed digest, a cut one, and a kind that is not checked (SHA-1).
+    ds[10] = ds[10] ^ 1
+    assert !ds_matches(wire_name("dskey.example.com"), key, ds)
+    assert !ds_matches(wire_name("dskey.example.com"), key, ds.view_of()[0..20])
+    assert !ds_matches(wire_name("dskey.example.com"), key, std.enc.hex_decode_vec("ec4505012bb183af5f22588179a53b0a98631fad1a292118")?)
+}
+
+test "canonical name order of RFC 4034 6.1" {
+    let sorted = ["example", "a.example", "yljkjljk.a.example", "Z.a.example", "zABC.a.EXAMPLE", "z.example", "\\1.z.example", "*.z.example", "\\200.z.example"]
+    for i in 0..sorted.len() {
+        for j in 0..sorted.len() {
+            let c = name_cmp(wire_name(sorted[i]), wire_name(sorted[j]))
+            assert (c is .Less) == (i < j) && (c is .Equal) == (i == j)
+        }
+    }
+    assert common_labels(wire_name("a.b.example"), wire_name("x.b.example")) == 2
+    assert name_under(wire_name("a.b.example"), wire_name("b.example")) && !name_under(wire_name("ab.example"), wire_name("b.example"))
+    assert name_tail(wire_name("a.b.example"), 1) == wire_name("example") && name_labels(wire_name(".")) == 0
+}
+
+test "NSEC3 hashes of RFC 5155 appendix A" {
+    let salt = std.enc.hex_decode_vec("aabbccdd")?
+    let cases = [("example", "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom"), ("a.example", "35mthgpgcu1qg68fab165klnsnk3dpvl"), ("*.w.example", "r53bq7cc2uvmubfu5ocmm6pers9tk9en")]
+    for c in cases {
+        let owner = wire_name("${c.1}.example")
+        let .Some(want) = nsec3_owner_hash(owner) else { fail std.NotFound {} }
+        assert std.bytes.eq(nsec3_hash(wire_name(c.0), salt, 12), want)
+    }
+    assert nsec3_owner_hash(wire_name("0p9mhaveqvm6t7vbl5lop2u3t2rp3to!.example")) is .None
+}
+
+test "signed data: records in canonical order, once, names in lowercase and in full" {
+    // MX 10 Mail.Example. as it comes out of a packet where the name was a pointer to offset 12.
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes(b"\x00\x00\x81\x80\x00\x01\x00\x02\x00\x00\x00\x00\x04Mail\x07Example\x00\x00\x0f\x00\x01")
+    packet.push_bytes(b"\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x04\x00\x0a\xc0\x0c")
+    packet.push_bytes(b"\xc0\x0c\x00\x0f\x00\x01\x00\x00\x00\x3c\x00\x03\x00\x05\x00")
+    let rrs = parse_records(packet)?
+    assert rrs.len() == 2 && rrs[0].name == wire_name("mail.example") && rrs[0].rdata.view_of().eq(b"\x00\x0a\x04Mail\x07Example\x00")
+    let out = std.bytes.Bytes.new()
+    signed_data(b"HEAD", rrs[0].name, 15, 3600, [rrs[0].rdata.clone(), rrs[1].rdata.clone(), rrs[0].rdata.clone()], mut out)
+    let want = std.bytes.Bytes.new()
+    want.push_bytes(b"HEAD")
+    want.push_bytes(b"\x04mail\x07example\x00\x00\x0f\x00\x01\x00\x00\x0e\x10\x00\x03\x00\x05\x00")
+    want.push_bytes(b"\x04mail\x07example\x00\x00\x0f\x00\x01\x00\x00\x0e\x10\x00\x10\x00\x0a\x04mail\x07example\x00")
+    assert out.view_of().eq(want)
+}
+
+test "names from a packet: pointer loops, forward pointers and overlong names are refused" {
+    let out: Vec<u8> = []
+    assert (try name_at(b"\xc0\x00", 0, true, mut out)) is .Err(_)
+    assert (try name_at(b"\x01a\xc0\x04\xc0\x02", 2, true, mut out)) is .Err(_)
+    assert (try name_at(b"\x05ab", 0, true, mut out)) is .Err(_)
+    let long = std.bytes.Bytes.new()
+    for _ in 0..5u64 {
+        long.push_byte(63)
+        for _ in 0..63u64 { long.push_byte('a') }
+    }
+    long.push_byte(0)
+    assert (try name_at(long, 0, true, mut out)) is .Err(_)
+}
+
+test "type bitmaps and what an NSEC record denies" {
+    // A (1), NS (2), RRSIG (46), NSEC (47) in window 0; CAA (257) in window 1.
+    let bitmap = b"\x00\x06\x60\x00\x00\x00\x00\x03\x01\x01\x40"
+    assert has_type(bitmap, 1) && has_type(bitmap, 2) && has_type(bitmap, 46) && has_type(bitmap, 257)
+    assert !has_type(bitmap, 28) && !has_type(bitmap, 43) && !has_type(bitmap, 258) && !has_type(b"\x00\x09\x60", 1)
+    // b.example -> d.example with A, and the last record of the zone back to its top.
+    let rrs: Vec<Rr> = []
+    let pairs = [("example", "b.example", b"\x00\x01\x22"), ("b.example", "d.example", b"\x00\x01\x40"), ("d.example", "example", b"\x00\x01\x20")]
+    for p in pairs {
+        let rdata = wire_name(p.1)
+        rdata.push_bytes(p.2)
+        rrs.push(Rr { section: 2, name: wire_name(p.0), rtype: TYPE_NSEC, ttl: 60, rdata: move rdata })
+    }
+    let zone = wire_name("example")
+    let uses: Vec<u64> = [0, 1, 2]
+    assert deny_name(rrs, uses, zone, wire_name("c.example")) == .Proven
+    assert deny_name(rrs, uses, zone, wire_name("z.example")) == .Proven
+    assert deny_name(rrs, uses, zone, wire_name("b.example")) == .None
+    assert deny_data(rrs, uses, zone, wire_name("b.example"), TYPE_AAAA) == .Proven
+    assert deny_data(rrs, uses, zone, wire_name("b.example"), TYPE_A) == .None
+    // d.example is a delegation: no DS there, and nothing known about names below it.
+    assert deny_data(rrs, uses, zone, wire_name("d.example"), TYPE_DS) == .Delegation
+    assert deny_data(rrs, uses, zone, wire_name("d.example"), TYPE_A) == .None
+    assert deny_name(rrs, uses, zone, wire_name("x.d.example")) == .None
+    // With only the first record, the wildcard is not shown to be missing.
+    assert deny_name(rrs, [1], zone, wire_name("c.example")) == .None
+    assert deny_closer(rrs, uses, zone, wire_name("c.example"), 1) == .Proven
+    assert deny_closer(rrs, uses, zone, wire_name("c.example"), 2) == .None
+}
+
+test "the root key in the code is read, and a DS record from text" {
+    provide { std.sys.Env.Test } {
+        let v = Validator.new()
+        assert !v.use_test_root() && !v.test_root
+        std.sys.Env.Test.set("HEMUX_ROOT_DS", ".\t3600\tIN\tDS\t12345 13 2 00ff")
+        assert v.use_test_root() && v.test_root
+    }
+}
+
+/// An NSEC3 record of `zone` without salt or iterations: from the hash `own` to `next`.
+priv fn nsec3_rr(zone: [u8], own: [u8], next: [u8], optout: bool, types: [u8]) -> Rr {
+    let name: Vec<u8> = [32]
+    name.push_bytes(std.bytes.of_str(std.text.ascii_lower_str(std.enc.base32_str(own, .HexNoPad))))
+    name.push_bytes(zone)
+    let rdata: Vec<u8> = [1, if optout { 1 } else { 0 }, 0, 0, 0, 20]
+    rdata.push_bytes(next)
+    rdata.push_bytes(types)
+    Rr { section: 2, name: move name, rtype: TYPE_NSEC3, ttl: 60, rdata: move rdata }
+}
+
+test "NSEC3 opt-out: a wildcard answer and an absent type at a wildcard are not secure (RFC 5155 9.2)" {
+    // The whole zone: its top with NS and SOA, and *.example with A.
+    let zone = wire_name("example")
+    let top = nsec3_hash(zone, b"", 0)
+    let star = nsec3_hash(wire_name("*.example"), b"", 0)
+    let n = wire_name("c.example")
+    let uses: Vec<u64> = [0, 1]
+    for optout in [false, true] {
+        let rrs = [nsec3_rr(zone, top, star, optout, b"\x00\x01\x22"), nsec3_rr(zone, star, top, optout, b"\x00\x01\x40")]
+        let want: Denial = if optout { .Unsigned } else { .Proven }
+        assert deny_closer(rrs, uses, zone, n, 1) == want
+        assert deny_data(rrs, uses, zone, n, TYPE_AAAA) == want
+        assert deny_data(rrs, uses, zone, n, TYPE_A) == .None
+        assert deny_name(rrs, uses, zone, n) == .None
+    }
+}
+
+test "an answer with more records than are checked is wrong" {
+    provide { Tls } {
+        let rrs: Vec<Rr> = []
+        for i in 0..513u64 { rrs.push(Rr { section: 1, name: [1, 'a', 0], rtype: TYPE_A, ttl: 60, rdata: [192, 0, (i >> 8).to_u8(), (i & 255).to_u8()] }) }
+        let budget: u64 = 128
+        let v = Validator.new()
+        assert v.check([1, 'a', 0], TYPE_A, 0, rrs, 1_800_000_000, mut budget) is .Wrong
+        let _ = rrs.pop()?
+        assert v.check([1, 'a', 0], TYPE_A, 0, rrs, 1_800_000_000, mut budget) is .Need { .. }
+    }
+}

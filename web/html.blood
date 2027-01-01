@@ -1,0 +1,364 @@
+namespace web
+
+/// Text from the network made safe for HTML text and quoted attributes. Every name goes through here.
+pub fn esc(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != '&' && c != '<' && c != '>' && c != '"' && c != '\'' { continue }
+        out.push(s[from..i])
+        out.push(match c { '&' => "&amp;", '<' => "&lt;", '>' => "&gt;", '"' => "&quot;", _ => "&#39;" })
+        from = i + 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// One decimal place.
+pub fn f1(x: f64) -> str {
+    let out = ""
+    std.text.push_f64(mut out, x, 1)
+    out
+}
+
+/// 1234567 as "1,234,567".
+pub fn n0(v: u64) -> str {
+    let plain = "$v"
+    let out = ""
+    for i in 0..plain.len() {
+        if i > 0 && (plain.len() - i) % 3 == 0 { out.push(",") }
+        out.push_byte(plain.byte(i))
+    }
+    out
+}
+
+/// A short count: 886, 1.7k, 123k, 1.2m.
+pub fn kn(v: u64) -> str {
+    if v < 1000 { return "$v" }
+    let (size, unit): (u64, str) = if v < 1_000_000 { (1000, "k") } else if v < 1_000_000_000 { (1_000_000, "m") } else { (1_000_000_000, "b") }
+    let tenths = v / (size / 10)
+    if tenths < 100 && tenths % 10 != 0 { "${tenths / 10}.${tenths % 10}$unit" } else { "${tenths / 10}$unit" }
+}
+
+pub fn two(v: u64) -> str { if v < 10 { "0$v" } else { "$v" } }
+
+pub fn ratio(a: u64, b: u64) -> f64 { if b == 0 { 0.0 } else { a.to_f64() / b.to_f64() } }
+
+pub fn pct(a: u64, b: u64) -> str { if b == 0 { "0%" } else { "${f1(100.0 * ratio(a, b))}%" } }
+
+pub fn mb(bytes: u64) -> str {
+    if bytes >= 1_048_576 { "${f1(ratio(bytes, 1_048_576))} MB" } else { "${n0((bytes + 512) / 1024)} KB" }
+}
+
+pub fn dur(s: u64) -> str {
+    if s >= 86_400 { return "${s / 86_400} d ${s % 86_400 / 3600} h" }
+    if s >= 3600 { return "${s / 3600} h ${s % 3600 / 60} min" }
+    if s >= 60 { return "${s / 60} min" }
+    "$s s"
+}
+
+/// A time taken, given in microseconds.
+pub fn took(us: u64) -> str {
+    if us < 1000 { return "$us µs" }
+    if us < 10_000 { return "${f1(ratio(us, 1000))} ms" }
+    "${(us + 500) / 1000} ms"
+}
+
+pub fn countdown(s: u64) -> str { "${s / 60}:${two(s % 60)}" }
+
+// Times are Unix ms shifted by the browser's offset from UTC.
+pub fn local(ms: u64, tz_min: i64) -> u64 {
+    let v = ms.to_i64() + tz_min * 60_000
+    if v < 0 { 0 } else { v.to_u64() }
+}
+
+pub fn hm(t: u64) -> str {
+    let s = t / 1000 % 86_400
+    "${two(s / 3600)}:${two(s % 3600 / 60)}"
+}
+
+pub fn hms(t: u64) -> str { "${hm(t)}:${two(t / 1000 % 60)}" }
+
+pub fn weekday(t: u64) -> str {
+    match (t / 86_400_000 + 4) % 7 { 0 => "Sun", 1 => "Mon", 2 => "Tue", 3 => "Wed", 4 => "Thu", 5 => "Fri", _ => "Sat" }
+}
+
+/// The day of the month and the month, 0 for January.
+priv fn month_day(t: u64) -> (u64, u64) {
+    let z = t / 86_400_000 + 719_468
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    (doy - (153 * mp + 2) / 5 + 1, (mp + 2) % 12)
+}
+
+/// "Wed 30".
+pub fn day_name(t: u64) -> str {
+    let (day, _) = month_day(t)
+    "${weekday(t)} $day"
+}
+
+/// "31 Dec".
+pub fn date_name(t: u64) -> str {
+    let (day, month) = month_day(t)
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "$day ${names[month]}"
+}
+
+pub fn qtype_name(t: u64) -> str {
+    match t {
+        1 => "A", 2 => "NS", 5 => "CNAME", 6 => "SOA", 12 => "PTR", 15 => "MX", 16 => "TXT",
+        28 => "AAAA", 33 => "SRV", 64 => "SVCB", 65 => "HTTPS", 255 => "ANY", _ => "TYPE$t",
+    }
+}
+
+/// An address as text, IPv4-mapped as IPv4; empty when unknown.
+pub fn addr_text(hi: u64, lo: u64) -> str {
+    if hi == 0 && lo == 0 { return "" }
+    if hi == 0 && (lo >> 32u32) == 0xFFFF {
+        return "${(lo >> 24u32) & 255}.${(lo >> 16u32) & 255}.${(lo >> 8u32) & 255}.${lo & 255}"
+    }
+    let g: Vec<u64> = []
+    for i in 0..8u64 { g.push(((if i < 4 { hi } else { lo }) >> ((3 - i % 4) * 16).to_u32()) & 0xFFFF) }
+    // The longest run of two or more zero groups is written as "::".
+    let at: u64 = 8
+    let len: u64 = 1
+    let run: u64 = 0
+    for i in 0..8u64 {
+        if g[i] != 0 {
+            run = 0
+            continue
+        }
+        run += 1
+        if run > len {
+            len = run
+            at = i + 1 - run
+        }
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < 8 {
+        if i == at {
+            out.push("::")
+            i += len
+            continue
+        }
+        if !out.is_empty() && !out.ends_with(":") { out.push(":") }
+        push_hex(mut out, g[i])
+        i += 1
+    }
+    out
+}
+
+priv fn push_hex(mut out: str, v: u64) {
+    let digits = "0123456789abcdef"
+    let shift: u32 = 12
+    while shift > 0 && (v >> shift) == 0 { shift -= 4 }
+    loop {
+        out.push_byte(digits.byte((v >> shift) & 15))
+        if shift == 0 { break }
+        shift -= 4
+    }
+}
+
+/// The address or host of an upstream URL.
+pub fn upstream_host(url: str) -> str {
+    let from: u64 = 0
+    for i in 0..url.len() {
+        if url.byte(i) == '/' && i > 0 && url.byte(i - 1) == '/' {
+            from = i + 1
+            break
+        }
+    }
+    let to = from
+    while to < url.len() && url.byte(to) != '/' && url.byte(to) != '?' && url.byte(to) != '#' { to += 1 }
+    url[from..to].clone()
+}
+
+pub fn protocol_name(url: str) -> str {
+    if url.starts_with("h3:") { "HTTP/3" } else if url.starts_with("https:") { "HTTPS" } else if url.starts_with("quic:") { "DNS over QUIC" }
+    else if url.starts_with("sdns:") { "DNSCrypt" } else if url.starts_with("odoh:") { "ODoH" } else { "DNS" }
+}
+
+/// The first `n` - 1 characters and an ellipsis when `s` is longer than `n` bytes.
+pub fn cut(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    let to = n - 1
+    while to > 0 && !s.is_char_boundary(to) { to -= 1 }
+    "${s[0..to].clone()}…"
+}
+
+priv fn icon_path(name: str) -> str {
+    match name {
+        "overview" => r#"<path d="M3 12h4l3-8 4 16 3-8h4"/>"#,
+        "cache" => r#"<path d="M12 3 3.5 7.5 12 12l8.5-4.5z"/><path d="m3.5 12 8.5 4.5 8.5-4.5M3.5 16.5 12 21l8.5-4.5"/>"#,
+        "upstreams" => r#"<rect x="3.5" y="13" width="17" height="7" rx="2"/><path d="M7.5 16.5h.01M11 16.5h.01M12 10V3M8.5 6.5 12 3l3.5 3.5"/>"#,
+        "home" => r#"<path d="M4 11 12 4l8 7v8.5H4z"/>"#,
+        "higher" => r#"<path d="M12 19V6M6.5 11 12 5.5 17.5 11"/>"#,
+        "lower" => r#"<path d="M12 5v13M6.5 13l5.5 5.5 5.5-5.5"/>"#,
+        "devices" => r#"<rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18h3"/>"#,
+        "log" => r#"<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>"#,
+        "insights" => r#"<rect x="3" y="3" width="8" height="11" rx="1.5"/><rect x="14" y="3" width="7" height="6" rx="1.5"/><rect x="3" y="17" width="8" height="4" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/>"#,
+        "rules" => r#"<path d="M12 3 4.5 6v5.5c0 4.6 3.1 7.9 7.5 9.5 4.4-1.6 7.5-4.9 7.5-9.5V6z"/><path d="m9 12 2.2 2.2L15.2 10"/>"#,
+        "settings" => r#"<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.7"/><circle cx="8" cy="17" r="2.7"/>"#,
+        "chev" => r#"<path d="m14.5 6-6 6 6 6"/>"#,
+        "more" => r#"<circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>"#,
+        "pause" => r#"<path d="M8.5 5v14M15.5 5v14"/>"#,
+        "play" => r#"<path d="M7 4.5v15l12-7.5z"/>"#,
+        "sun" => r#"<circle cx="12" cy="12" r="4"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"/>"#,
+        "moon" => r#"<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/>"#,
+        "x" => r#"<path d="m6 6 12 12M18 6 6 18"/>"#,
+        "plus" => r#"<path d="M12 5v14M5 12h14"/>"#,
+        "down" => r#"<path d="M12 4v11M7 10.5l5 5 5-5M5 20h14"/>"#,
+        "stop" => r#"<circle cx="12" cy="12" r="8.5"/><path d="m6 6 12 12"/>"#,
+        "check" => r#"<path d="m5 12.5 4.5 4.5L19 7.5"/>"#,
+        "warn" => r#"<path d="M12 3.5 2.5 20h19z"/><path d="M12 10v4.5M12 17.3v.01"/>"#,
+        "out" => r#"<path d="M14 4H6v16h8M10.5 12H21M17.5 8.5 21 12l-3.5 3.5"/>"#,
+        "trash" => r#"<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 13h9l1-13"/>"#,
+        "bolt" => r#"<path d="M13 2.5 5 13.5h6l-1 8 8-11h-6z"/>"#,
+        "up" => r#"<path d="M6 18 18 6M9 6h9v9"/>"#,
+        "table" => r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 10h17M10 10v9.5"/>"#,
+        "image" => r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="m4 17 5-5 4 4 3-3 4.5 4.5"/>"#,
+        _ => "",
+    }
+}
+
+pub fn icon(name: str) -> str { "<svg class=\"icon\" viewBox=\"0 0 24 24\" aria-hidden=\"true\">${icon_path(name)}</svg>" }
+
+pub const LOGO: str = r#"<svg viewBox="0 0 32 32" aria-hidden="true"><path class="drop" d="M16 2.5c5.2 6.4 9.8 11.3 9.8 17A9.8 9.8 0 0 1 16 29.5a9.8 9.8 0 0 1-9.8-10c0-5.7 4.6-10.6 9.8-17z"/><path class="veins" d="M16 12v5.5M16 17.5c0 3-4.2 2.6-4.2 6M16 17.5c0 3 4.2 2.6 4.2 6M16 17.5v7.5"/></svg>"#
+
+/// A button; `label` and `arg` are escaped here.
+pub fn btn(label: str, act: str, arg: str, cls: str, ic: str, attr: str) -> str {
+    let pic = if ic == "" { "" } else { icon(ic) }
+    "<button type=\"button\" class=\"$cls\" data-act=\"$act\" data-arg=\"${esc(arg)}\" $attr>$pic${esc(label)}</button>"
+}
+
+/// A button that shows only its icon.
+pub fn icon_btn(label: str, act: str, arg: str, cls: str, ic: str) -> str {
+    "<button type=\"button\" class=\"$cls\" data-act=\"$act\" data-arg=\"${esc(arg)}\" aria-label=\"${esc(label)}\" title=\"${esc(label)}\">${icon(ic)}</button>"
+}
+
+/// A segmented control; `opts` is "value|Label" pairs.
+pub fn seg(act: str, cur: str, opts: Vec<str>, label: str) -> str {
+    let out = "<div class=\"seg\" role=\"group\" aria-label=\"$label\">"
+    for o in opts {
+        let p = o.split("|")
+        let on = if p[0] == cur { "true" } else { "false" }
+        out.push("<button type=\"button\" data-act=\"$act\" data-arg=\"${p[0]}\" aria-pressed=\"$on\">${p[1]}</button>")
+    }
+    out.push("</div>")
+    out
+}
+
+pub fn switch_box(set: str, on: bool, label: str) -> str {
+    let c = if on { "checked" } else { "" }
+    "<input class=\"switch\" type=\"checkbox\" role=\"switch\" data-set=\"$set\" aria-label=\"$label\" $c>"
+}
+
+pub fn panel(title: str, body: str, tools: str, cls: str) -> str {
+    "<section class=\"panel $cls\"><div class=\"panel-head\"><h2>$title</h2>$tools</div>$body</section>"
+}
+
+pub fn blank(title: str, text: str, button: str) -> str { "<div class=\"blank\"><h3>$title</h3><p>$text</p>$button</div>" }
+
+/// A table of already escaped cells; the first column is a name, the others numbers.
+pub fn table(heads: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let out = "<div class=\"scroll\"><table><thead><tr>"
+    for i in 0..heads.len() {
+        let c = if i > 0 { "class=\"right\"" } else { "" }
+        out.push("<th $c>${heads[i]}</th>")
+    }
+    out.push("</tr></thead><tbody>")
+    for r in 0..rows.len() {
+        out.push("<tr>")
+        for i in 0..rows.view_of()[r..r + 1][0].len() {
+            let c = if i > 0 { "right num" } else { "mono" }
+            out.push("<td class=\"$c\">${rows.view_of()[r..r + 1][0][i]}</td>")
+        }
+        out.push("</tr>")
+    }
+    out.push("</tbody></table></div>")
+    out
+}
+
+/// Legend entries as "class|Label".
+pub fn key(items: Vec<str>) -> str {
+    let out = "<ul class=\"key\">"
+    for o in items {
+        let p = o.split("|")
+        out.push("<li><svg viewBox=\"0 0 10 10\" aria-hidden=\"true\"><rect class=\"${p[0]}\" width=\"10\" height=\"10\" rx=\"2.5\"/></svg>${p[1]}</li>")
+    }
+    out.push("</ul>")
+    out
+}
+
+/// A number whose digits roll to their new value.
+pub fn odo(value: str, id: str) -> str {
+    let out = "<span class=\"odo num\" data-key=\"$id-${value.len()}\"><span class=\"sr\">$value</span>"
+    for i in 0..value.len() {
+        if !value.is_char_boundary(i) { continue }
+        let c = value.byte(i)
+        if c >= '0' && c <= '9' {
+            out.push("<span class=\"wheel\" aria-hidden=\"true\"><i class=\"d${c - '0'}\">0<br>1<br>2<br>3<br>4<br>5<br>6<br>7<br>8<br>9</i></span>")
+        } else {
+            let end = i + 1
+            while end < value.len() && !value.is_char_boundary(end) { end += 1 }
+            out.push("<span aria-hidden=\"true\">${value[i..end].clone()}</span>")
+        }
+    }
+    out.push("</span>")
+    out
+}
+
+pub fn under(name: str, domain: str) -> bool { name == domain || name.ends_with(".$domain") }
+
+/// A name of the own network: no dot, a local zone, or the reverse name of a private address.
+pub fn local_name(name: str) -> bool {
+    if !name.contains(".") { return true }
+    for z in ["local", "lan", "home", "internal", "home.arpa", "localhost"] {
+        if under(name, z.clone()) { return true }
+    }
+    let p = name.split(".")
+    let n = p.len()
+    if n >= 3 && under(name, "in-addr.arpa") {
+        let first = p[n - 3].clone()
+        if first == "10" || first == "127" || first == "0" { return true }
+        if n < 4 { return false }
+        let second = std.num.parse_u64(p[n - 4].clone()) catch { _ => 256 }
+        return (first == "192" && second == 168) || (first == "169" && second == 254) || (first == "172" && second >= 16 && second <= 31)
+    }
+    if n >= 4 && under(name, "ip6.arpa") {
+        // fc00::/7, fe80::/10 and ::1, whose nibbles are written backwards.
+        if p[n - 3] == "f" && (p[n - 4] == "c" || p[n - 4] == "d") { return true }
+        if n >= 5 && p[n - 3] == "f" && p[n - 4] == "e" && (p[n - 5] == "8" || p[n - 5] == "9" || p[n - 5] == "a" || p[n - 5] == "b") { return true }
+        if n != 34 || p[0] != "1" { return false }
+        for i in 1..32u64 {
+            if p[i] != "0" { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// A rule without AdGuard's marks around the domain.
+pub fn bare(rule: str) -> str {
+    let from: u64 = 0
+    let to = rule.len()
+    if rule.starts_with("@@") { from = 2 }
+    if rule[from..to].clone().starts_with("||") { from += 2 }
+    if rule[from..to].clone().starts_with("*.") { from += 2 }
+    if to > from && rule.byte(to - 1) == '^' { to -= 1 }
+    rule[from..to].clone()
+}
+
+/// Whether a logged name is a plain host name that a rule can be made of.
+pub fn ruleable(name: str) -> bool {
+    if name.len() == 0 || name == "." { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { return false }
+    }
+    true
+}

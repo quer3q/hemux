@@ -1,0 +1,60 @@
+[server]
+bind_addr = "127.0.0.1:5353"
+data_dir = "/etc/hemux/data"
+filter_aaaa = true
+dns64 = ""                         # a prefix such as "64:ff9b::/96" turns DNS64 on
+rate_limit = 100                   # queries per second from all clients together, more get no answer; 0: no limit
+
+[upstream]
+mode = "forward"                   # or "recursive"
+address = ["h3://8.8.8.8/dns-query", "h3://8.8.4.4/dns-query"]
+timeout_ms = 4000
+hedge_ms = 200                     # no answer after this long: the next upstream is asked too; 0: never
+dnssec = false                     # true: check signatures, wrong ones get SERVFAIL
+
+[cache]
+max_entries = 1000
+min_ttl = 0
+prefetch = 0                       # 3: a name with 3 recent hits is asked again just before its answer ends; 0: never
+serve_stale = false                # true: an answer is still served for an hour past its TTL while it is asked again
+
+[blocking]
+enabled = true
+refresh_hours = 168
+
+[dashboard]
+enabled = true                     # false: no web page, no statistics, no log
+bind_addr = "192.168.99.1:8054"
+password = "change-me"
+log_size = 500                     # recent queries kept in memory, 0 turns the log off, at most 10000
+theme = "dark"                     # dark, light or auto
+accent = "abyss"                   # abyss, ember, moss, cobalt, dusk, rose, sand, volt, mono
+show_local = false                 # true: names hemux answers itself are in the pictures and top lists too
+menu_collapsed = false
+
+# ---- lists: one entry per line ----
+
+[lists]
+blocklists = [
+  "https://adguardteam.github.io/HostlistsRegistry/assets/filter_48.txt",
+  "/etc/hemux/my-list.txt",        # or a local file
+]
+block = [
+  "playstation.net",               # and all subdomains
+]
+allow = [
+  "good.example.com",
+]
+
+[overrides]                        # exact name, or "*.name" for its subdomains
+"nas.home" = "192.168.99.10"       # one address or a list, IPv4 and IPv6
+
+# Rules for one device, by its address; the first [[device]] that has the client decides.
+# They work only where the devices ask hemux themselves: behind another resolver hemux sees one address.
+#[[device]]
+#name = "kids-tablet"
+#from = ["192.168.99.50"]          # addresses or networks, IPv4 or IPv6
+#block = ["youtube.com"]           # checked before [lists]
+#allow = []
+#blocking = true                   # false: [lists] does not apply to this device
+#filter_aaaa = true                # leave out to use the one of [server]

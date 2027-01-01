@@ -1,0 +1,32 @@
+/// DNS resolver: local DNS in, encrypted upstreams or own recursion out, with blocking and a dashboard.
+Package {
+    name: "hemux"
+    entry: "hemux.main"
+    src: "src"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["hx_*"]
+        common: Link { c_sources: ["src/net/tls.c", "gen/assets.c"], c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"] }
+        linux: Link { libs: ["ssl", "crypto", "noeh"] }
+        macos: Link { libs: ["ssl", "crypto"] }
+        // The quic package builds its C part for Linux and macOS only: scripts/native.sh puts it and the libraries into gen/.
+        windows: Link {
+            c_sources: ["gen/quic_shim.c"]
+            c_flags: ["-DNGTCP2_STATICLIB"]
+            include_dirs: ["src/net/win", "gen/include"]
+            lib_dirs: ["gen/lib"]
+            libs: ["ngtcp2", "ngtcp2_crypto_ossl", "ssl", "crypto", "ws2_32", "crypt32", "advapi32"]
+        }
+    }
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.h3", source: .Blood, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "quic", source: .Blood, allow_ffi: true, caps: [.Clock, .Fs, .Net] }
+    ]
+    grants: [
+        Grant { via: ["quic", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

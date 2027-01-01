@@ -1,0 +1,92 @@
+namespace hemux
+
+priv fn wire_of(domain: str) -> Vec<u8> {
+    let out = [0u8; 256]
+    let n = domain_wire(std.bytes.of_str(domain), mut out)
+    assert n > 0
+    out[..n].to_vec()
+}
+
+priv fn rules_of(text: str) -> Rules {
+    let rules = Rules {}
+    let _ = take_lines(std.bytes.of_str(text), true, std.u64.MAX, mut rules)
+    rules
+}
+
+priv fn hit(list: Blocklist, name: str) -> bool { list.blocks(wire_of(name)) }
+
+test "every form, with exact counts" {
+    let text = "! comment\n# comment\n[Adblock Plus 2.0]\n\n||a.example^\nb.example\n*.c.example\n||*.d.example^\n|e.example^\n0.0.0.0 f.example g.example # two\n127.0.0.1 h.example\n:: i.example\n::1 j.example\n||zip^\n||*.mov^\n||whole.example\n||imp.example^$$important\n||deny.example^$$denyallow=ok.deny.example|fine.deny.example\n@@||un.a.example^\n||ad-*.example.com^\n||track.\n|start*x^\nmid*dle\nexample.com##.ad\n##.banner\n#@#x\n||p.example^$$popup\n||s.example^$$script,important\n||d2.example^$$doc\n||r.example^$$dnsrewrite=1.2.3.4\n/regex[0-9]+/\n||u.example/path\n@@||w*.example^\n@@||o.example^$$important\n127.0.0.1 localhost\n127.0.0.1 localhost.localdomain\n192.168.1.5 nas\n0.0.0.0 word\nword\n||word\n||*^\n@@||*.wild.example^\n||deny-*.example^$$denyallow=not/valid\n"
+    let rules = rules_of(text)
+    assert rules.hashes.len() == 15
+    assert rules.pattern_count == 4
+    assert rules.exceptions.len() == 3
+    assert rules.rules == 20
+    assert rules.ignored == 20
+    let list = Blocklist.from_rules(move rules)
+    for name in ["a.example", "x.y.b.example", "c.example", "d.example", "e.example", "g.example", "j.example", "file.zip", "a.mov", "whole.example", "imp.example", "x.deny.example"] {
+        assert hit(list, name)
+    }
+    for name in ["nota.example", "example", "un.a.example", "x.un.a.example", "ok.deny.example", "fine.deny.example", "example.com", "word", "nas", "localhost", "localhost.localdomain", "p.example"] {
+        assert !hit(list, name)
+    }
+    assert hit(list, "x.ad-1.example.com")
+    assert !hit(list, "bad-1.example.com")
+    assert !hit(list, "ad-1.example.com.net")
+    assert hit(list, "a.track.net")
+    assert !hit(list, "backtrack.net")
+    assert hit(list, "start.a.x")
+    assert !hit(list, "a.start.x")
+    assert hit(list, "amid-x-dle.net")
+}
+
+test "an exception-only list has no blocked names" {
+    let list = Blocklist.from_rules(rules_of("@@||ok.example^\n"))
+    assert list.rules() == 1
+    assert !hit(list, "ok.example")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lookup(list: Blocklist, name: [u8]) -> bool { list.blocks(name) }
+
+test "a lookup does not allocate, and its time with 0 and 400 patterns" {
+    let text = std.bytes.Bytes.new()
+    for i in 0..100_000u64 { text.push_str("||host$i.example^\n") }
+    text.push_str("@@||ok.host1.example^\n")
+    let rules = Rules {}
+    let _ = take_lines(text.view_of(), true, std.u64.MAX, mut rules)
+    let plain = Blocklist.from_rules(move rules)
+    let patterns = Rules {}
+    for i in 0..400u64 {
+        let line = if i % 2 == 0 { "||ad$i-*.example^" } else { "banner$i*.net^" }
+        parse_rule(std.bytes.of_str(line), mut patterns)
+    }
+    let patterned = Blocklist.from_rules(move patterns)
+    patterned.parts = plain.parts.clone()
+    let name = wire_of("www.some-ordinary-site.example.com")
+    assert !lookup(patterned, name)
+    assert lookup(plain, wire_of("a.host7.example"))
+    for list in [move plain, move patterned] {
+        let start = std.perf.now_ns()
+        let hits: u64 = 0
+        for _ in 0..10_000u64 {
+            if list.blocks(name) { hits += 1 }
+        }
+        let ns = (std.perf.now_ns() - start) / 10_000
+        assert hits == 0
+        dbg("patterns ${list.pattern_count}: $ns ns per lookup")
+    }
+}
+
+test "the shared list is changed in place, also while a reader still has it" {
+    let cell = ListCell.of(Blocklist.empty())
+    cell.edit { l => l.exceptions.push(7) }
+    assert cell.read { l => l.rules() } == 1
+    // A reader that should be gone by now keeps what it has; the list goes on with the change.
+    let reader = cell.now[0].share()
+    cell.edit { l => l.exceptions.push(9) }
+    assert reader.with { l => l.rules() } == 1
+    assert cell.read { l => l.rules() } == 2
+    reader.release()
+    cell.close()
+}

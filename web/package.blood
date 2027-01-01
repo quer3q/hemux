@@ -1,0 +1,6 @@
+/// The hemux dashboard page, built for wasm32-unknown-unknown; loader.js passes it every event.
+Package {
+    name: "web"
+    entry: "web.start"
+    ffi: Ffi { symbols: ["start", "event"] }
+}

@@ -1,0 +1,250 @@
+namespace web
+
+// What the graphs and top lists share: the span selector, the time axis, bars, lines, event marks,
+// the pointer and the sums of a span.
+
+pub fn span_name(s: u64) -> str { match s { 1 => "15m", 2 => "1h", 3 => "1d", 4 => "1w", _ => "all" } }
+pub fn span_say(s: u64) -> str { match s { 1 => "last 15 minutes", 2 => "last hour", 3 => "last day", 4 => "last week", _ => "since hemux started" } }
+priv fn span_tick(s: u64) -> u64 { match s { 1 => 180_000, 2 => 600_000, 3 => 10_800_000, _ => 86_400_000 } }
+
+/// Every graph and list with its own span, and the span it starts with.
+priv fn range_ids() -> Vec<str> { ["chart", "ups", "sites", "stops", "clients", "heat", "traffic", "flow", "times", "uplist", "rt", "cache", "ctimes"] }
+pub fn default_ranges() -> Vec<u64> { [3, 3, 3, 3, 3, 4, 3, 3, 3, 3, 2, 3, 3] }
+
+priv fn range_at(id: str) -> Option<u64> {
+    let ids = range_ids()
+    for i in 0..ids.len() {
+        if ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The span (1 to 4) of graph or list `id`.
+pub fn App.span_of(a: App, id: str) -> u64 {
+    if range_at(id) is .Some(i) { a.range[i] } else { 3 }
+}
+
+/// The argument of the action `span`, `<id>|<span name>`.
+pub fn App.set_span(mut a: App, arg: str) {
+    let p = arg.split("|")
+    if p.len() != 2 { return }
+    let .Some(i) = range_at(p[0]) else { return }
+    for s in 1..SPANS {
+        if span_name(s) != p[1] || a.range[i] == s { continue }
+        a.range[i] = s
+        // Growth compares two readings of the same span.
+        if p[0] == "traffic" {
+            a.seen = Map.new()
+            a.grown = Map.new()
+        }
+    }
+}
+
+/// The selector at the top right of a graph or list.
+pub fn App.span_pick(a: App, id: str, label: str) -> str {
+    let cur = a.span_of(id)
+    let out = "<div class=\"seg span\" role=\"group\" aria-label=\"$label, time span\">"
+    for s in 1..SPANS {
+        out.push("<button type=\"button\" data-act=\"span\" data-arg=\"$id|${span_name(s)}\" aria-pressed=\"${s == cur}\" aria-label=\"${span_say(s)}\">${span_name(s)}</button>")
+    }
+    out.push("</div>")
+    out
+}
+
+/// Unix ms of the start of slot `i` in an answer of time `now`.
+pub fn slot_at(span: u64, i: u64, now: u64) -> u64 {
+    let step = span_step(span)
+    let back = span_slots(span) - 1 - i
+    let last = now / step
+    if last < back { 0 } else { (last - back) * step }
+}
+
+/// A moment as a tooltip says it; `t` is local (see `local`).
+pub fn when(t: u64, span: u64) -> str {
+    if span == 1 { return hms(t) }
+    if span == 4 { return "${day_name(t)}, ${hm(t)}" }
+    hm(t)
+}
+
+/// The time labels under a picture whose slot `i` starts at `left + i * bw`; every second one is
+/// left out when `narrow`, and none is put where the right edge would cut it.
+pub fn App.ticks(a: App, span: u64, now: u64, left: f64, bw: f64, y: u64) -> str {
+    let n = span_slots(span)
+    let tick = span_tick(span)
+    let step = span_step(span)
+    let every: u64 = if a.narrow() { 2 } else { 1 }
+    let edge = n.to_f64() * (if span == 4 { 0.92 } else { 0.955 })
+    let out = ""
+    let k: u64 = 0
+    for i in 0..n {
+        let t = local(slot_at(span, i, now), a.tz)
+        if t % tick >= step || i.to_f64() >= edge { continue }
+        if k % every == 0 {
+            let text = if span == 4 { day_name(t) } else { hm(t) }
+            out.push("<text class=\"ax\" x=\"${f1(left + i.to_f64() * bw)}\" y=\"$y\">$text</text>")
+        }
+        k += 1
+    }
+    out
+}
+
+/// The frame of a chart over time.
+pub struct Axes {
+    pub span: u64,
+    /// The time of the answer that is drawn.
+    pub now: u64,
+    pub width: f64,
+    pub height: u64,
+    pub left: f64,
+    /// The y of value 0.
+    pub base: f64,
+    /// The width of one slot.
+    pub bw: f64,
+    pub max: f64,
+    /// The grid and the labels.
+    pub g: str,
+}
+
+pub fn Axes.x(x: Axes, i: u64) -> f64 { x.left + (i.to_f64() + 0.5) * x.bw }
+pub fn Axes.y(x: Axes, v: f64) -> f64 { x.base - (x.base - 12.0) * v / x.max }
+
+/// A round step that gives at most four or five grid lines up to `max`.
+priv fn nice_step(max: u64) -> u64 {
+    let p: u64 = 1
+    while p * 10 <= max / 3 { p *= 10 }
+    let steps: [u64; 3] = [1, 2, 5]
+    for i in 0..3 {
+        if max * 10 < 46 * steps[i] * p { return steps[i] * p }
+    }
+    10 * p
+}
+
+/// `unit` of the y labels: "n" counts, "b" bytes, "ms" milliseconds. `height` is that of a wide screen.
+pub fn App.axes(a: App, span: u64, now: u64, max: f64, unit: str, height: u64) -> Axes {
+    let small = a.narrow()
+    let width = if small { 360.0 } else { 1000.0 }
+    let h: u64 = if small { 210 } else { height }
+    let left = if small { 40.0 } else { 46.0 }
+    let base = (h - 26).to_f64()
+    let bw = (width - left) / span_slots(span).to_f64()
+    let x = Axes { span, now, width, height: h, left, base, bw, max: std.f64.max(max, 1.0), g: "" }
+    let step = nice_step(x.max.to_u64())
+    let v: u64 = 0
+    while v.to_f64() < x.max {
+        let y = x.y(v.to_f64())
+        x.g.push("<path class=\"grid\" d=\"M${f1(left)} ${f1(y)}H${f1(width)}\"/>")
+        if v > 0 {
+            let text = if unit == "b" { mb(v).replace(".0 ", " ") } else if unit == "ms" { "$v ms" } else if v >= 1_000_000 && v % 1_000_000 == 0 { "${v / 1_000_000}M" } else if v >= 1000 && v % 1000 == 0 { "${v / 1000}k" } else { n0(v) }
+            x.g.push("<text class=\"ax\" x=\"0\" y=\"${f1(y + 4.0)}\">$text</text>")
+        }
+        v += step
+    }
+    x.g.push(a.ticks(span, now, left, bw, h - 6))
+    x
+}
+
+/// One part of the stacked bars: a fill class and a value per slot.
+pub struct Series {
+    pub cls: str,
+    pub v: Vec<u64>,
+}
+
+/// Bars stacked from the base, the first series lowest.
+pub fn stack_bars(x: Axes, parts: Vec<Series>) -> str {
+    let out = ""
+    for i in 0..span_slots(x.span) {
+        let y = x.base
+        for k in 0..parts.len() {
+            if i >= parts[k].v.len() { continue }
+            let h = x.base - x.y(parts[k].v[i].to_f64())
+            y -= h
+            if h > 0.2 { out.push("<rect class=\"${parts[k].cls}\" x=\"${f1(x.left + i.to_f64() * x.bw + 0.75)}\" y=\"${f1(y)}\" width=\"${f1(x.bw - 1.5)}\" height=\"${f1(h)}\"/>") }
+        }
+    }
+    out
+}
+
+/// A line of class `ln0` to `ln3` through the slots with a value above 0. A gap of up to a sixth of
+/// the span is bridged; a value with a neighbor missing gets a dot.
+pub fn line(x: Axes, cls: str, v: Vec<f64>) -> str {
+    let d = ""
+    let dots = ""
+    let seen: Option<u64> = .None
+    let n = v.len()
+    for j in 0..n {
+        if v[j] <= 0.0 { continue }
+        let at = f1(x.x(j))
+        let y = f1(x.y(v[j]))
+        let near = if seen is .Some(s) { (j - s) * 6 <= n } else { false }
+        let next_to = if seen is .Some(s) { s + 1 == j } else { false }
+        if !next_to || j + 1 >= n || v[j + 1] <= 0.0 { dots.push("<circle class=\"$cls pt\" cx=\"$at\" cy=\"$y\" r=\"2.5\"/>") }
+        d.push("${if near { "L" } else { "M" }}$at $y")
+        seen = .Some(j)
+    }
+    if d == "" { return "" }
+    "<path class=\"line $cls\" d=\"$d\"/>$dots"
+}
+
+/// A mark for each event inside the span, drawn from `left` to `width` down to `bottom`.
+pub fn App.event_marks(a: App, span: u64, left: f64, width: f64, bottom: f64) -> str {
+    let range = span_slots(span) * span_step(span)
+    let out = ""
+    for i in 0..a.events.len() {
+        let at = a.events[i].at
+        // Kind 2 is `Drop`: an upstream went down.
+        if a.events[i].kind != 2 { continue }
+        if at > a.data_now || a.data_now - at >= range { continue }
+        // An event of this moment would be cut in half by the right edge.
+        let x = std.f64.min(left + (width - left) * (1.0 - ratio(a.data_now - at, range)), width - 4.5)
+        out.push("<g class=\"mark\" data-tip=\"${when(local(at, a.tz), span)}|${esc(a.events[i].text)}\"><path d=\"M${f1(x)} 6V${f1(bottom)}\"/><circle cx=\"${f1(x)}\" cy=\"6\" r=\"4.5\"/></g>")
+    }
+    out
+}
+
+/// The whole chart. `body` is bars or lines; `tips` says per slot what the pointer shows under the
+/// time of that slot (lines of it are split by "\n"), and draws the cross line.
+pub fn App.chart(a: App, x: Axes, body: str, tips: Vec<str>, label: str) -> str {
+    let out = "<svg class=\"chart\" viewBox=\"0 0 ${f1(x.width)} ${x.height}\" role=\"img\" aria-label=\"$label, ${span_say(x.span)}\">${x.g}$body"
+    for i in 0..std.num.min(tips.len(), span_slots(x.span)) {
+        let at = f1(x.left + i.to_f64() * x.bw)
+        let time = when(local(slot_at(x.span, i, x.now), a.tz), x.span)
+        out.push("<g class=\"hit\" data-tip=\"$time|${esc(tips[i])}\"><rect x=\"$at\" width=\"${f1(x.bw)}\" height=\"${f1(x.base)}\"/><path d=\"M${f1(x.x(i))} 0V${f1(x.base)}\"/></g>")
+    }
+    out.push(a.event_marks(x.span, x.left, x.width, x.base))
+    out.push("</svg>")
+    out
+}
+
+/// The sums of a span, all 0 while its `count` table is not here.
+pub struct Sums {
+    pub q: u64 = 0,
+    pub b: u64 = 0,
+    pub cached: u64 = 0,
+    pub own: u64 = 0,
+    pub failed: u64 = 0,
+    pub upstream: u64 = 0,
+    pub bytes_in: u64 = 0,
+    pub bytes_out: u64 = 0,
+}
+
+pub fn App.sums(a: App, span: u64) -> Sums {
+    let t = Sums {}
+    for i in 0..a.spans[span].count.len() {
+        t.q += a.spans[span].count[i].q
+        t.b += a.spans[span].count[i].b
+        t.cached += a.spans[span].count[i].cached
+        t.own += a.spans[span].count[i].own
+        t.failed += a.spans[span].count[i].failed
+        t.upstream += a.spans[span].count[i].upstream()
+        t.bytes_in += a.spans[span].count[i].bytes_in
+        t.bytes_out += a.spans[span].count[i].bytes_out
+    }
+    t
+}
+
+/// A response time as p50 and p99 are shown; 0 means nothing was answered.
+pub fn quantile(us: u64) -> str {
+    if us == 0 { return "none" }
+    if us < 1000 { return "under 1 ms" }
+    "${(us + 500) / 1000} ms"
+}

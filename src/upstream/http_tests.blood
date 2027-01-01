@@ -1,0 +1,36 @@
+namespace hemux
+
+priv const HEAD: str = "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+
+priv fn step(text: str, eof: bool) -> H1Step { h1_answer(std.bytes.of_str(text), eof, DOH_TYPE) }
+
+test "h1_answer reads sized, chunked and unsized answers and waits for split ones" {
+    let whole = "${HEAD}Content-Length: 3\r\n\r\nabcNEXT"
+    let .Done { ok, body, used, close } = step(whole, false) else { fail std.Malformed { at: 0 } }
+    assert ok && !close && body.view_of().eq(b"abc") && used == whole.len() - 4
+    for cut in 0..whole.len() - 4 { assert step(whole[..cut], false) is .More }
+    assert step(whole[..20], true) is .Bad
+
+    let chunked = "${HEAD}Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n1\r\nc\r\n0\r\n\r\nNEXT"
+    let .Done { ok, body, used, .. } = step(chunked, false) else { fail std.Malformed { at: 1 } }
+    assert ok && body.view_of().eq(b"abc") && used == chunked.len() - 4
+    assert step("${HEAD}Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n", false) is .More
+
+    assert step("${HEAD}\r\nabc", false) is .More
+    let .Done { body, close, .. } = step("${HEAD}\r\nabc", true) else { fail std.Malformed { at: 2 } }
+    assert close && body.view_of().eq(b"abc")
+}
+
+test "h1_answer refuses what is not a DNS answer of at most 65,535 bytes" {
+    let .Done { ok, .. } = step("HTTP/1.1 500 Oops\r\nContent-Type: application/dns-message\r\nContent-Length: 0\r\n\r\n", false) else { fail std.Malformed { at: 0 } }
+    assert !ok
+    let .Done { ok, close, .. } = step("HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nConnection: Close\r\nContent-Length: 1\r\n\r\nx", false) else { fail std.Malformed { at: 1 } }
+    assert !ok && close
+    assert step("${HEAD}Content-Length: 65536\r\n\r\n", false) is .Bad
+    assert step("${HEAD}Transfer-Encoding: chunked\r\n\r\n10000\r\n", false) is .Bad
+    assert step("${HEAD}Content-Length: 99999999999999999999\r\n\r\n", false) is .Bad
+    assert step("SSH-2.0-OpenSSH\r\n\r\n", false) is .Bad
+    assert step("HTTP/1.1 100 Continue\r\n\r\n", false) is .Interim { used: 25 }
+    let long = std.bytes.Bytes.zeroed(20_000)
+    assert h1_answer(long, false, DOH_TYPE) is .Bad
+}

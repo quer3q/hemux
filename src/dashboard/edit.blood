@@ -1,0 +1,238 @@
+namespace hemux
+
+/// Why a request of the page is refused: the HTTP status and one sentence for the user.
+pub struct Refused {
+    pub status: u16,
+    pub why: str,
+}
+
+priv fn bad_edit(why: str) -> Refused { Refused { status: 400, why: "$why Nothing changed." } }
+
+/// Changes when the config text changes; the page sends it back with an edit.
+pub fn config_hash(text: str) -> str { "${std.crypto.siphash13(0x6865_6d75_7800_0003, 0x636f_6e66_6967_0004, std.bytes.of_str(text))}" }
+
+/// The settings of the page with their defaults; 's' is text, 'b' true or false, 'n' a whole number.
+priv const SETTINGS: [(str, u8, str); 23] = [
+    ("server.bind_addr", 's', "0.0.0.0:53"), ("server.data_dir", 's', "."), ("server.filter_aaaa", 'b', "false"),
+    ("server.dns64", 's', ""), ("server.rate_limit", 'n', "100"), ("upstream.mode", 's', "forward"), ("upstream.timeout_ms", 'n', "4000"),
+    ("upstream.hedge_ms", 'n', "200"),
+    ("upstream.dnssec", 'b', "false"), ("cache.max_entries", 'n', "1000"), ("cache.min_ttl", 'n', "0"),
+    ("cache.prefetch", 'n', "0"), ("cache.serve_stale", 'b', "false"),
+    ("blocking.enabled", 'b', "true"), ("blocking.refresh_hours", 'n', "168"), ("dashboard.enabled", 'b', "false"),
+    ("dashboard.bind_addr", 's', "127.0.0.1:8054"), ("dashboard.password", 's', ""), ("dashboard.log_size", 'n', "500"),
+    ("dashboard.theme", 's', "dark"), ("dashboard.accent", 's', "abyss"),
+    ("dashboard.show_local", 'b', "false"), ("dashboard.menu_collapsed", 'b', "false"),
+]
+
+priv fn list_keys() -> Vec<str> { ["upstream.address", "upstream.fallback", "lists.blocklists", "lists.block", "lists.allow"] }
+
+/// The first word and the rest of a line.
+priv fn first_word(line: str) -> (str, str) {
+    match try line.find(" ") {
+        .Ok(i) => (line[..i].clone(), line[i + 1..].clone()),
+        .Err(_) => (line.clone(), ""),
+    }
+}
+
+priv fn section_of(key: str) -> str { first_word(key.replace(".", " ")).0 }
+
+priv fn digits(v: str) -> bool {
+    for i in 0..v.len() {
+        if v.byte(i) < '0' || v.byte(i) > '9' { return false }
+    }
+    !v.is_empty() && v.len() <= 18
+}
+
+/// A list as the config has them: one entry per line.
+priv fn list_value(items: [str]) -> str {
+    if items.len == 0 { return "[]" }
+    let out = "[\n"
+    for item in items { out.push("  ${toml.format_toml_string(item)},\n") }
+    out.push("]")
+    out
+}
+
+/// One `[[device]]` as config text, from the lines of a `device` edit. Returns its name too.
+priv fn device_text(lines: [str]) -> (str, str) fails { Refused } {
+    let name = ""
+    let from: Vec<str> = []
+    let block: Vec<str> = []
+    let allow: Vec<str> = []
+    let tail = ""
+    for line in lines {
+        let (key, value) = first_word(line)
+        if key == "name" {
+            name = value
+        } else if key == "from" {
+            from.push(value)
+        } else if key == "block" {
+            block.push(value)
+        } else if key == "allow" {
+            allow.push(value)
+        } else if key == "blocking" || key == "filter_aaaa" {
+            if value != "true" && value != "false" { fail bad_edit("$key must be true or false.") }
+            tail.push("$key = $value\n")
+        } else if key != "" {
+            fail bad_edit("A device has no '$key'.")
+        }
+    }
+    if name == "" { fail bad_edit("A device needs a name.") }
+    (name, "[[device]]\nname = ${toml.format_toml_string(name)}\nfrom = ${list_value(from)}\nblock = ${list_value(block)}\nallow = ${list_value(allow)}\n$tail")
+}
+
+/// Where each `[[device]]` starts and ends in `text`. Comments and empty lines before the next table are not its.
+priv fn device_spans(text: str) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    let start: Option<u64> = .None
+    let end: u64 = 0
+    let at: u64 = 0
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.starts_with("[") {
+            if start is .Some(from) { spans.push((from, end)) }
+            start = if t.replace(" ", "").replace("\t", "").starts_with("[[device]]") { .Some(at) } else { .None }
+        }
+        if start is .Some(_) && !t.is_empty() && !t.starts_with("#") { end = std.num.min(at + line.len() + 1, text.len()) }
+        at += line.len() + 1
+    }
+    if start is .Some(from) { spans.push((from, end)) }
+    spans
+}
+
+/// `text` with the device `name` replaced by `device`, removed when that is empty, or added at the end.
+/// toml.edit cannot add a table, so this works on the text.
+priv fn put_device(text: str, name: str, device: str) -> str fails { Refused } {
+    let names: Vec<str> = []
+    if (try toml.parse(text)) is .Ok(doc) && doc.get("device") is .Some(.Array(items)) {
+        for t in items { names.push(cfg_str(t, "name", "") catch { _ => "" }) }
+    }
+    let spans = device_spans(text)
+    // A file written in a way this does not follow: better no change than a wrong one.
+    if spans.len() != names.len() { fail bad_edit("The devices of this config file cannot be changed from here. Edit the file itself.") }
+    match (names.find_index { n => n == name }) {
+        .Some(i) => "${text[..spans[i].0]}$device${text[spans[i].1..]}",
+        .None => if device.is_empty() { text.clone() } else { "$text${if text.ends_with("\n") || text.is_empty() { "" } else { "\n" }}\n$device" },
+    }
+}
+
+/// The config `text` after the edit lines of the page (src/dashboard/API.md), all of them or none.
+/// Values are quoted here, so a value cannot add a line of its own. Comments stay.
+pub fn edit_config(text: str, lines: str) -> str fails { Refused } {
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail bad_edit("The config file does not load (line $line, column $col: $msg)."),
+    }
+    let rows = lines.split("\n")
+    let ops: Vec<toml.EditOp> = []
+    let sections: Vec<str> = []
+    // Name and new text of each device edit; an empty text removes it.
+    let devices: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let (op, rest) = first_word(rows[i])
+        let (key, value) = first_word(rest)
+        i += 1
+        if op == "" { continue }
+        if op == "set" {
+            let kind: u8 = 0
+            for s in SETTINGS {
+                if s.0 == key { kind = s.1 }
+            }
+            if kind == 0 { fail bad_edit("hemux has no setting '$key'.") }
+            if kind == 'b' && value != "true" && value != "false" { fail bad_edit("$key must be true or false.") }
+            if kind == 'n' && !digits(value) { fail bad_edit("$key must be a whole number.") }
+            ops.push(.Set { path: key.clone(), raw_value: value.clone(), as_string: kind == 's' })
+        } else if op == "list" {
+            let n = std.num.parse_u64(value) catch { _ => rows.len() }
+            if !list_keys().contains(key) || n > rows.len() - i { fail bad_edit("This is not a list hemux has: '$key'.") }
+            ops.push(.Set { path: key.clone(), raw_value: list_value(rows.view_of()[i..i + n]), as_string: false })
+            i += n
+        } else if op == "override" || op == "unoverride" {
+            if key == "" { fail bad_edit("An override needs a name.") }
+            let path = "overrides.${toml.format_toml_string(key)}"
+            if op == "unoverride" {
+                ops.push(.Del { path, if_exists: true })
+            } else {
+                let ips = value.split(",")
+                let raw = toml.format_toml_string(ips[0])
+                for k in 1..ips.len() { raw.push(", ${toml.format_toml_string(ips[k])}") }
+                if ips.len() > 1 { raw = "[$raw]" }
+                ops.push(.Set { path, raw_value: raw, as_string: false })
+            }
+        } else if op == "device" {
+            let n = std.num.parse_u64(rest) catch { _ => rows.len() }
+            if n > rows.len() - i { fail bad_edit("A device edit says how many lines it has.") }
+            devices.push(device_text(rows.view_of()[i..i + n])?)
+            i += n
+            continue
+        } else if op == "undevice" {
+            devices.push((rest.clone(), ""))
+            continue
+        } else {
+            fail bad_edit("hemux does not know the edit '$op'.")
+        }
+        let section = section_of(key)
+        let section = if op == "override" { "overrides" } else { section }
+        if op != "unoverride" && doc.get(section) is .None && !sections.contains(section) { sections.push(section.clone()) }
+    }
+    // toml.edit cannot add a table, so a missing one is added as text first.
+    let base = text.clone()
+    for s in sections { base.push("${if base.ends_with("\n") || base.is_empty() { "" } else { "\n" }}\n[$s]\n") }
+    let out = try { toml.edit(base, ops)? } catch {
+        toml.EditError.Parse { error } => fail bad_edit("Line ${error.line}: ${error.msg}."),
+        toml.EditError.NotFound { path } => fail bad_edit("The config has no '$path'."),
+        toml.EditError.Conflict { path, msg } => fail bad_edit("'$path' cannot be set: $msg."),
+    }
+    for d in devices { out = put_device(out, d.0, d.1)? }
+    out
+}
+
+priv fn plain(v: toml.Value, fallback: str) -> str {
+    match v {
+        .Str(s) => s.replace("\n", " "),
+        .Int(n) => "$n",
+        .Bool(b) => if b { "true" } else { "false" },
+        _ => fallback.clone(),
+    }
+}
+
+/// The config form of src/dashboard/API.md for the file `text`. `confirm` is its first line or empty.
+/// A file that does not load gives only hash, path and text, so that the editor can repair it.
+pub fn config_form(text: str, path: str, confirm: str, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_str("${confirm}hash ${config_hash(text)}\npath $path\n")
+    if (try toml.parse(text)) is .Ok(doc) {
+        for s in SETTINGS {
+            let table = doc.get(section_of(s.0)) ?? toml.Value.Table { entries: [] }
+            let key: str = s.0[section_of(s.0).len() + 1..].clone()
+            let value = if table.get(key) is .Some(v) { plain(v, s.2) } else { s.2.clone() }
+            out.push_str("set ${s.0} $value\n")
+        }
+        for l in list_keys() {
+            let table = doc.get(section_of(l)) ?? toml.Value.Table { entries: [] }
+            let items = cfg_strings(table, l[section_of(l).len() + 1..].clone()) catch { _ => [] }
+            for item in items { out.push_str("item $l ${item.replace("\n", " ")}\n") }
+        }
+        let over = doc.get("overrides") ?? toml.Value.Table { entries: [] }
+        if over is .Table { entries } {
+            for e in entries {
+                let ips = cfg_strings(over, e.key) catch { _ => [] }
+                out.push_str("override ${e.key} ")
+                for i in 0..ips.len() { out.push_str("${if i > 0 { "," } else { "" }}${ips[i]}") }
+                out.push_byte('\n')
+            }
+        }
+        if doc.get("device") is .Some(.Array(items)) {
+            for t in items {
+                out.push_str("device ${plain(t.get("name") ?? toml.Value.Str(""), "")}\n")
+                for key in ["from", "block", "allow"] {
+                    let entries = cfg_strings(t, key) catch { _ => [] }
+                    for e in entries { out.push_str("$key ${e.replace("\n", " ")}\n") }
+                }
+                out.push_str("blocking ${plain(t.get("blocking") ?? toml.Value.Bool(true), "true")}\n")
+                if t.get("filter_aaaa") is .Some(v) { out.push_str("filter_aaaa ${plain(v, "false")}\n") }
+            }
+        }
+    }
+    out.push_str("toml\n")
+    out.push_str(text)
+}

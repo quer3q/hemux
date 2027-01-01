@@ -1,0 +1,116 @@
+namespace hemux
+
+// What the two threads say to each other. The DNS thread owns the server, the UI thread the dashboard and
+// its statistics; nothing is shared but these messages.
+
+/// A batch is offered to the UI thread at this size: about 150 queries.
+pub const FEED_BATCH: u64 = 8192
+/// Places in each channel. A full one never holds the DNS thread: records are dropped and counted.
+pub const FEED_PLACES: u64 = 16
+/// The answer is for nobody: the confirm timer asked.
+pub const NO_CONN: u64 = std.u64.MAX
+
+/// From the DNS thread, in the order things happened.
+pub enum ToUi {
+    /// Query, upstream and event records, see `feed_query`.
+    Records(std.bytes.Bytes),
+    Status { conn: u64, st: Status },
+    /// The whole answer to connection `conn`.
+    Done { conn: u64, status: u16, binary: bool, body: std.bytes.Bytes },
+    /// New settings are in use (`status` 200) or were refused with `why`. `same` maps each new upstream
+    /// to its old index, for the statistics.
+    Applied { conn: u64, back: bool, status: u16, why: str, same: Vec<u64> },
+    /// The statistics start again.
+    Clear,
+}
+
+/// From the UI thread.
+pub enum ToDns {
+    Status { conn: u64 },
+    Cache { conn: u64, from: u64 },
+    Action { conn: u64, body: str },
+    /// Settings that need no new socket: in use at once, no answer.
+    Live { cfg: Config },
+    /// Settings whose sockets and upstreams are opened and tested first; `back`: the old ones return, untested.
+    Apply { conn: u64, cfg: Config, back: bool },
+    /// The UI thread ends; `failed` when its poller did.
+    Bye { failed: bool },
+}
+
+priv fn outcome_code(o: Outcome) -> u8 {
+    match o { .Cache => 0, .Upstream => 1, .Blocked => 2, .Own => 3, .Failed => 4 }
+}
+
+priv fn kind_code(k: EventKind) -> u8 {
+    match k { .Config => 0, .List => 1, .Drop => 2, .Clock => 3, .Other => 4 }
+}
+
+/// One answered client query, with the arguments of `Stats.query_from`. `name` is at most 255 bytes.
+pub fn feed_query(mut b: std.bytes.Bytes, wall: u64, name: [u8], qtype: u16, outcome: Outcome, upstream: u64, rcode: u8,
+    took_ns: u64, bytes_in: u64, bytes_out: u64, hi: u64, lo: u64) {
+    let n = std.num.min(name.len, 255)
+    b.push_byte(1)
+    b.push_u64_le(wall)
+    b.push_u64_le(took_ns)
+    b.push_u64_le(hi)
+    b.push_u64_le(lo)
+    b.push_u32_le(std.num.min(bytes_in, 0xFFFF_FFFF).to_u32())
+    b.push_u32_le(std.num.min(bytes_out, 0xFFFF_FFFF).to_u32())
+    b.push_u16_le(qtype)
+    b.push_byte(outcome_code(outcome))
+    b.push_byte(std.num.min(upstream, 255).to_u8())
+    b.push_byte(rcode)
+    b.push_byte(n.to_u8())
+    b.push_bytes(name[0..n])
+}
+
+/// One question to an upstream, with the arguments of `Stats.upstream_at`.
+pub fn feed_upstream(mut b: std.bytes.Bytes, wall: u64, index: u64, ok: bool, took_ns: u64, bytes: u64) {
+    b.push_byte(2)
+    b.push_u64_le(wall)
+    b.push_u64_le(took_ns)
+    b.push_u32_le(std.num.min(bytes, 0xFFFF_FFFF).to_u32())
+    b.push_byte(std.num.min(index, 255).to_u8())
+    b.push_byte(if ok { 1 } else { 0 })
+}
+
+pub fn feed_event(mut b: std.bytes.Bytes, wall: u64, kind: EventKind, text: str) {
+    let n = std.num.min(text.len(), STATS_EVENT)
+    b.push_byte(3)
+    b.push_u64_le(wall)
+    b.push_byte(kind_code(kind))
+    b.push_byte(n.to_u8())
+    b.push_bytes(std.bytes.of_str(text)[0..n])
+}
+
+priv fn le(p: [u8], at: u64, bytes: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..bytes { v |= p[at + i].to_u64() << (8 * i) }
+    v
+}
+
+/// Counts every record of a batch. A record that is cut short ends it: both ends are this program.
+pub fn feed_apply(mut s: Stats, p: [u8]) {
+    let at: u64 = 0
+    while at < p.len {
+        let tag = p[at]
+        if tag == 1 && at + 47 <= p.len && at + 47 + p[at + 46].to_u64() <= p.len {
+            let n = p[at + 46].to_u64()
+            let outcome: Outcome = match p[at + 43] { 0 => .Cache, 1 => .Upstream, 2 => .Blocked, 3 => .Own, _ => .Failed }
+            s.query_from(le(p, at + 1, 8), p[at + 47..at + 47 + n], le(p, at + 41, 2).to_u16(), outcome, p[at + 44].to_u64(), p[at + 45],
+                le(p, at + 9, 8), le(p, at + 33, 4), le(p, at + 37, 4), le(p, at + 17, 8), le(p, at + 25, 8))
+            at += 47 + n
+        } else if tag == 2 && at + 23 <= p.len {
+            s.upstream_at(le(p, at + 1, 8), p[at + 21].to_u64(), p[at + 22] == 1, le(p, at + 9, 8), le(p, at + 17, 4))
+            at += 23
+        } else if tag == 3 && at + 11 <= p.len && at + 11 + p[at + 10].to_u64() <= p.len {
+            let n = p[at + 10].to_u64()
+            let kind: EventKind = match p[at + 9] { 0 => .Config, 1 => .List, 2 => .Drop, 3 => .Clock, _ => .Other }
+            // Cut at any byte: `Stats.event` cuts at a character again.
+            s.event(le(p, at + 1, 8), kind, std.text.from_utf8_lossy(p[at + 11..at + 11 + n]))
+            at += 11 + n
+        } else {
+            return
+        }
+    }
+}

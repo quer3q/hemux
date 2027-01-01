@@ -1,0 +1,117 @@
+namespace hemux
+
+priv const DOQ_REQUEST_CANCELLED: u64 = 3
+
+/// One query: its stream and what has come back on it, with the length in front.
+priv struct DoqRequest {
+    stream: quic.StreamId,
+    rx: std.bytes.Bytes,
+}
+
+/// DNS over QUIC (RFC 9250): one stream for each query.
+pub linear struct Doq {
+    q: QuicPath,
+    requests: Vec<DoqRequest>,
+    /// Requests that failed in `ask`, to be reported.
+    failed: Vec<u64> = [],
+}
+
+pub fn Doq.open(u: Upstream, mut io: LinkIo, base: u64, now: u64) -> Doq needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { LinkError } {
+    Doq { q: QuicPath.open(u, true, mut io, base, now)?, requests: [] }
+}
+
+pub fn Doq.close(move l: Doq, mut io: LinkIo) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    let Doq { q, .. } = move l
+    q.close(mut io)
+}
+
+/// Sends `wire` with DNS id 0 and its length in front, and ends the stream; the request id is the stream id.
+pub fn Doq.ask(mut l: Doq, wire: [u8], mut io: LinkIo, now: u64) -> Option<u64> needs { quic.Native } {
+    if l.q.down || wire.len() < 12 || wire.len() > 65_535 { return .None }
+    let stream = l.q.raw[0].open_bidi_stream() catch { _ => return .None }
+    io.buf.clear()
+    io.buf.push_u16_be(wire.len().to_u16())
+    io.buf.push_u16_be(0)
+    io.buf.push_bytes(wire[2..])
+    let taken = l.q.raw[0].stream_write(stream, io.buf, true) catch { _ => 0 }
+    if taken != io.buf.len() {
+        // shortcut: a query that does not fit the send window fails (a window is far larger), queue the rest if servers offer small ones
+        let _ = try l.q.raw[0].stream_reset(stream, DOQ_REQUEST_CANCELLED)
+        // A failed request with an id, not a refusal: the link is flushed and the reset goes out.
+        l.failed.push(stream.raw())
+        return .Some(stream.raw())
+    }
+    l.q.sent(now)
+    l.requests.push(DoqRequest { stream, rx: std.bytes.Bytes.new() })
+    .Some(stream.raw())
+}
+
+priv fn Doq.find(l: Doq, id: u64) -> Option<u64> {
+    for i in 0..l.requests.len() {
+        if l.requests[i].stream.raw() == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Drops request `i` and tells the server that its answer is not wanted.
+priv fn Doq.stop(mut l: Doq, i: u64) needs { quic.Native } {
+    let _ = try l.q.raw[0].stream_stop_sending(l.requests[i].stream, DOQ_REQUEST_CANCELLED)
+    let _ = try l.requests.swap_remove(i)
+}
+
+pub fn Doq.cancel(mut l: Doq, id: u64) needs { quic.Native } {
+    if l.find(id) is .Some(i) {
+        l.stop(i)
+        l.q.cancelled = true
+    }
+}
+
+/// Reads what stream `id` has. An event when the answer is whole or the stream is of no use.
+priv fn Doq.read(mut l: Doq, id: quic.StreamId) -> Option<LinkEvent> needs { quic.Native } {
+    let .Some(i) = l.find(id.raw()) else { return .None }
+    let rx = std.mem.take(mut l.requests[i].rx)
+    let got = try l.q.raw[0].stream_read(id, mut rx, 65_538 - rx.len())
+    let fin = got is .Ok(r) && r.fin
+    if got is .Ok(_) && !fin && rx.len() <= 65_537 {
+        l.requests[i].rx = move rx
+        return .None
+    }
+    if fin && rx.len() >= 14 && rx.len() - 2 == ((rx.byte(0).to_u64() << 8) | rx.byte(1).to_u64()) {
+        let _ = try l.requests.swap_remove(i)
+        rx.consume(2)
+        return .Some(.Answer { id: id.raw(), body: move rx })
+    }
+    l.stop(i)
+    .Some(.Failed { id: id.raw() })
+}
+
+priv fn Doq.closed(mut l: Doq, why: str) -> Option<LinkEvent> {
+    l.q.down = true
+    l.requests.clear()
+    l.failed.clear()
+    .Some(.Closed { why: why.clone() })
+}
+
+pub fn Doq.next_event(mut l: Doq) -> Option<LinkEvent> needs { quic.Native } {
+    if l.q.down { return .None }
+    if (try l.failed.pop()) is .Ok(id) { return .Some(.Failed { id }) }
+    while l.q.raw[0].next_event() is .Some(ev) {
+        let out: Option<LinkEvent> = match ev {
+            .StreamReadable { id, .. } => l.read(id),
+            .StreamReset { id, .. } | .StreamClosed { id, .. } => if l.find(id.raw()) is .Some(i) {
+                let _ = try l.requests.swap_remove(i)
+                .Some(.Failed { id: id.raw() })
+            } else {
+                .None
+            },
+            .ConnectionClosed { is_application, code } => {
+                l.q.peer_closed()
+                l.closed("closed, app=$is_application code=$code")
+            }
+            _ => .None,
+        }
+        if out is .Some(_) { return out }
+    }
+    let .Some(why) = l.q.take_dead() else { return .None }
+    l.closed(why)
+}

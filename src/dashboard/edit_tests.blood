@@ -1,0 +1,65 @@
+namespace hemux
+
+priv const EDIT_BASE: str = "[server]\nbind_addr = \"127.0.0.1:5353\" # where\n\n[upstream]\naddress = \"udp://127.0.0.1\"\n\n[dashboard]\nenabled = true\n\n# ---- lists ----\n[lists]\nblock = [\n  \"old.example\", # mine\n]\n"
+
+priv fn edit_or_why(text: str, lines: str) -> str {
+    edit_config(text, lines) catch { Refused { why, .. } => "refused: $why" }
+}
+
+test "edits keep comments, quote values and are all or nothing" {
+    let out = edit_or_why(EDIT_BASE, "set server.bind_addr 127.0.0.1:5354\nlist lists.block 2\na.example\nb\"\\n[x]\nset cache.min_ttl 30\noverride nas.home 192.168.99.10\noverride *.lab.home 10.0.0.1,fd00::1\nset dashboard.theme light\n")
+    assert out.contains("bind_addr = \"127.0.0.1:5354\" # where")
+    assert out.contains("# ---- lists ----")
+    assert out.contains("block = [\n  \"a.example\",\n  \"b\\\"\\\\n[x]\",\n]")
+    assert !out.contains("old.example") && out.contains("\"*.lab.home\" = [\"10.0.0.1\", \"fd00::1\"]")
+    let loaded = try parse_config(out)
+    assert loaded is .Ok(_)
+    let .Ok((cfg, warnings)) = loaded else { return }
+    assert cfg.min_ttl == 30 && cfg.overrides.len() == 2 && cfg.overrides[1].v6.len() == 1 && cfg.dashboard.theme == "light"
+    // The entry with a quote is no rule, and it did not become a section.
+    assert warnings.len() == 1
+
+    let gone = edit_or_why(out, "unoverride nas.home\nunoverride not.there\nlist lists.block 0\n")
+    assert !gone.contains("nas.home") && gone.contains("lab.home") && gone.contains("block = []")
+
+    for bad in ["set server.filter_aaaa yes", "set cache.min_ttl 1 # x", "set no.such 1", "list lists.block 5\na", "list server.bind_addr 0", "drop all"] {
+        let r = try edit_config(EDIT_BASE, "set dashboard.theme light\n$bad")
+        assert r is .Err(Refused { status: 400, .. })
+    }
+}
+
+test "a device is added as text, changed in place and removed, and comments stay" {
+    let base = "${EDIT_BASE}\n[[device]]\nname = \"tv\" # the big one\nfrom = \"192.168.99.7\"\n\n# ---- keep me ----\n[overrides]\n\"nas.home\" = \"10.0.0.9\"\n"
+    let kids = "device 6\nname kids tablet\nfrom 192.168.99.50\nfrom fd00::/64\nblock youtube.com\nblocking false\nfilter_aaaa true\n"
+    let out = edit_or_why(base, "${kids}set cache.min_ttl 5\n")
+    assert out.contains("# where") && out.contains("# the big one") && out.contains("# ---- keep me ----\n[overrides]") && out.ends_with("blocking = false\nfilter_aaaa = true\n")
+    let loaded = try parse_config(out)
+    assert loaded is .Ok((cfg, _)) && cfg.devices.len() == 2 && cfg.devices[1].name == "kids tablet" && cfg.devices[1].nets.len() == 2 && cfg.min_ttl == 5 && cfg.overrides.len() == 1
+    let form = std.bytes.Bytes.new()
+    config_form(out, "/p", "", mut form)
+    assert std.text.from_utf8_lossy(form.view_of()).contains("\noverride nas.home 10.0.0.9\ndevice tv\nfrom 192.168.99.7\nblocking true\ndevice kids tablet\nfrom 192.168.99.50\nfrom fd00::/64\nblock youtube.com\nblocking false\nfilter_aaaa true\ntoml\n")
+    // The first device changes where it stands, so the order of matching stays.
+    let changed = edit_or_why(out, "device 3\nname tv\nfrom 192.168.99.0/24\nallow good.example\n")
+    assert changed.contains("# ---- keep me ----\n[overrides]") && !changed.contains("192.168.99.7")
+    let again = try parse_config(changed)
+    assert again is .Ok((cfg, _)) && cfg.devices.len() == 2 && cfg.devices[0].name == "tv" && cfg.overrides.len() == 1
+    let gone = edit_or_why(changed, "undevice tv\nundevice nobody\n")
+    assert !gone.contains("192.168.99.0/24") && gone.contains("kids tablet") && gone.contains("# ---- keep me ----\n[overrides]")
+    assert edit_or_why(gone, "undevice kids tablet\n") == edit_or_why(changed, "undevice kids tablet\nundevice tv\n")
+    for bad in ["device 9\nname a", "device 1\nfrom 10.0.0.1", "device 2\nname a\ncolour red", "device 2\nname a\nblocking yes"] {
+        assert (try edit_config(base, bad)) is .Err(Refused { status: 400, .. })
+    }
+}
+
+test "a saved config replaces the old file" {
+    // Ui.keep and Server.take rely on it, and the plain rename call of Windows refuses an existing file.
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("hemux.toml")?
+        std.sys.Fs.write(path, b"old".to_vec())?
+        std.sys.Fs.write("$path.new", b"new".to_vec())?
+        std.sys.Fs.rename("$path.new", path)?
+        assert std.sys.Fs.read_text(path)? == "new"
+    }
+}

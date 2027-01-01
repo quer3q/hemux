@@ -1,0 +1,182 @@
+namespace web
+
+// The Rules and Settings pages.
+
+fn entry(kind: str, value: str, extra: str) -> str {
+    "<li><span class=\"mono clip grow\">${esc(value)}</span>$extra${icon_btn("Remove $value", "remove", "$kind|$value", "small quiet square", "x")}</li>"
+}
+
+fn App.adder(a: App, kind: str, hint: str, label: str, second: str) -> str {
+    let bad = if a.err_field == kind { "aria-invalid=\"true\"" } else { "" }
+    "<form class=\"adder\" data-add=\"$kind\"><input class=\"mono\" name=\"v\" placeholder=\"$hint\" aria-label=\"$label\" autocomplete=\"off\" spellcheck=\"false\" $bad>$second<button>${icon("plus")}Add</button></form>${a.error_at(kind)}"
+}
+
+fn App.ago(a: App, at: u64) -> str {
+    let s = if a.data_now > at { (a.data_now - at) / 1000 } else { 0 }
+    if s < 5 { "now" } else { "${dur(s)} ago" }
+}
+
+priv fn App.list_rows(a: App) -> str {
+    let out = "<ul class=\"lists\">"
+    for src in a.cfg.list("lists.blocklists") {
+        let says = "Waiting for the first download"
+        for i in 0..a.lists.len() {
+            if a.lists[i].source != src || a.lists[i].at == 0 { continue }
+            let ignored = if a.lists[i].ignored > 0 { ", ${n0(a.lists[i].ignored)} ignored because DNS cannot do them" } else { "" }
+            let t = local(a.lists[i].at, a.tz)
+            says = "${n0(a.lists[i].rules)} rules$ignored. Updated ${date_name(t)}, ${hm(t)}, ${a.ago(a.lists[i].at)}"
+        }
+        out.push("<li data-key=\"${esc(src)}\"><span class=\"grow\"><b class=\"mono src\">${esc(src)}</b><small class=\"num\">$says</small></span>${icon_btn("Remove list", "remove", "blocklists|$src", "small quiet square", "trash")}</li>")
+    }
+    out.push("</ul>")
+    out
+}
+
+/// The list in memory as its 256 parts; while it is swapped the new ones light up.
+priv fn parts(refresh: str) -> str {
+    let done: u64 = 0
+    let words = refresh.split(" ")
+    for i in 0..words.len() {
+        if words[i] == "part" && i + 1 < words.len() { done = std.num.parse_u64(words[i + 1]) catch { _ => 0 } }
+    }
+    let out = "<svg class=\"parts\" viewBox=\"0 0 640 40\" role=\"img\" aria-label=\"The list in memory, 256 parts\">"
+    for i in 0..256u64 {
+        let c = if i < done { "class=\"new\"" } else { "" }
+        out.push("<rect $c x=\"${i % 64 * 10}\" y=\"${i / 64 * 10}\" width=\"8.5\" height=\"8.5\" rx=\"2\"/>")
+    }
+    out.push("</svg>")
+    out
+}
+
+pub fn App.view_rules(a: App) -> str {
+    let refresh = ""
+    let rules: u64 = 0
+    let bytes: u64 = 0
+    if a.info is .Some(i) {
+        refresh = i.refresh.clone()
+        rules = i.rules
+        bytes = i.list_bytes
+    }
+    let running = refresh != "" || a.updating.is_some()
+    let text = if refresh == "" && running { "Updating the lists" } else if refresh == "" { "In memory: ${n0(rules)} rules in 256 parts, ${mb(bytes)}." } else { esc(refresh) }
+    let body = "${a.list_rows()}${a.adder("blocklists", if a.narrow() { "https://… or /path" } else { "https://… or /etc/hemux/my-list.txt" }, "Link or file path", "")}<div class=\"refresh\"><div class=\"refresh-head\"><p>$text</p></div>${parts(refresh)}</div>"
+    let tools = "<div class=\"tools\">${a.pause_ctl()}${btn("Update", "refresh", "", "", "down", if running { "disabled" } else { "" })}</div>"
+    let h = "<h1 class=\"sr\">Rules</h1>"
+    h.push(panel("Blocklists", body, tools, ""))
+    let blocked = "<ul class=\"entries\">"
+    for v in a.cfg.list("lists.block") { blocked.push(entry("block", v, "")) }
+    blocked.push("</ul>${a.adder("block", "example.com", "Domain to block", "")}")
+    let allowed = "<ul class=\"entries\">"
+    for v in a.cfg.list("lists.allow") { allowed.push(entry("allow", v, "")) }
+    allowed.push("</ul>${a.adder("allow", "example.com", "Domain to allow", "")}")
+    let own = "<ul class=\"entries\">"
+    for i in 0..a.cfg.names.len() { own.push(entry("overrides", a.cfg.names[i], "<span class=\"mono dim\">${esc(a.cfg.addrs[i])}</span>")) }
+    own.push("</ul>${a.adder("overrides", "nas.home", "Name", "<input class=\"mono\" name=\"ip\" placeholder=\"192.168.99.10\" aria-label=\"Address\" autocomplete=\"off\">")}")
+    h.push("<div class=\"thirds\">${panel("Always blocked", blocked, "", "")}${panel("Always allowed", allowed, "", "")}${panel("Own answers", own, "", "")}</div>")
+    h
+}
+
+fn row(label: str, hint: str, control: str) -> str {
+    let small = if hint == "" { "" } else { "<small>$hint</small>" }
+    "<div class=\"row\"><span class=\"grow\"><b>$label</b>$small</span>$control</div>"
+}
+
+/// A field that saves when it is left, with its error below the row.
+fn App.field_row(a: App, label: str, hint: str, key: str, name: str, kind: str) -> str {
+    let bad = if a.err_field == key { "aria-invalid=\"true\"" } else { "" }
+    let input = "<input class=\"mono\" type=\"$kind\" data-set=\"$key\" value=\"${esc(a.cfg.get(key))}\" aria-label=\"$name\" autocomplete=\"off\" $bad>"
+    "${row(label, hint, input)}${a.error_at(key)}"
+}
+
+fn App.switch_row(a: App, label: str, hint: str, key: str) -> str { row(label, hint, switch_box(key, a.cfg.flag(key), label)) }
+
+/// The config file with its parts marked, for the layer behind the editor.
+pub fn paint_toml(text: str) -> str {
+    let out = ""
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.starts_with("#") {
+            out.push("<i class=\"tc\">${esc(line)}</i>\n")
+        } else if t.starts_with("[") {
+            out.push("<i class=\"th\">${esc(line)}</i>\n")
+        } else {
+            paint_values(line, mut out)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// Strings, numbers, true, false and a trailing comment of one `key = value` line.
+priv fn paint_values(line: str, mut out: str) {
+    let plain: u64 = 0
+    let i: u64 = 0
+    let n = line.len()
+    let value = false
+    while i < n {
+        let c = line.byte(i)
+        let cls = ""
+        let end = i + 1
+        if c == '"' {
+            while end < n && line.byte(end) != '"' { end += if line.byte(end) == '\\' { 2 } else { 1 } }
+            end = std.num.min(end + 1, n)
+            cls = "ts"
+        } else if c == '#' {
+            end = n
+            cls = "tc"
+        } else if c == '=' || c == '[' || c == ',' {
+            value = true
+        } else if value && ((c >= '0' && c <= '9') || c == 't' || c == 'f') {
+            while end < n && line.byte(end) != ' ' && line.byte(end) != ',' && line.byte(end) != ']' && line.byte(end) != '#' { end += 1 }
+            let word = line[i..end].clone()
+            if word == "true" || word == "false" || (c >= '0' && c <= '9') { cls = "tv" }
+        }
+        if cls != "" {
+            out.push(esc(line[plain..i].clone()))
+            out.push("<i class=\"$cls\">${esc(line[i..end].clone())}</i>")
+            plain = end
+        }
+        i = end
+    }
+    out.push(esc(line[plain..n].clone()))
+}
+
+pub fn App.view_settings(a: App) -> str {
+    if !a.cfg.loaded { return "<h1 class=\"sr\">Settings</h1>" }
+    let theme = a.cfg.get("dashboard.theme")
+    let accent = a.cfg.get("dashboard.accent")
+    let swatches = "<div class=\"swatches\" role=\"group\" aria-label=\"Accent\">"
+    for s in ["abyss", "ember", "moss", "cobalt", "dusk", "rose", "sand", "volt", "mono"] {
+        let on = s == accent
+        swatches.push("<button type=\"button\" class=\"swatch\" data-act=\"scheme\" data-arg=\"$s\" data-dot=\"$s\" aria-pressed=\"$on\" aria-label=\"$s\" title=\"$s\"><i></i></button>")
+    }
+    swatches.push("</div>")
+    let h = "<h1 class=\"sr\">Settings</h1><div class=\"settings\">"
+    h.push(panel("Appearance", "${row("Theme", "", seg("theme", theme, ["dark|Dark", "light|Light", "auto|Auto"], "Theme"))}${row("Accent", esc(accent), swatches)}", "", ""))
+
+    let listen = a.field_row("Resolver", "Where queries come in.", "server.bind_addr", "Resolver address", "text")
+    listen.push(a.switch_row("Hide IPv6 addresses", "Answers AAAA questions with nothing.", "server.filter_aaaa"))
+    listen.push(a.field_row("Query limit", "Queries per second from all clients together; more get no answer. 0 is no limit.", "server.rate_limit", "Queries per second", "text"))
+    listen.push(a.field_row("DNS64 prefix", "Empty is off. Needs IPv6 addresses shown.", "server.dns64", "DNS64 prefix", "text"))
+    h.push(panel("Listening", listen, "", ""))
+
+    let blocking = a.switch_row("Blocking", "", "blocking.enabled")
+    blocking.push(a.field_row("Download lists every", "Hours.", "blocking.refresh_hours", "Hours between downloads", "text"))
+    blocking.push(a.field_row("Data folder", "", "server.data_dir", "Data folder", "text"))
+    h.push(panel("Blocking", blocking, "", ""))
+
+    let dash = a.field_row("Address", "", "dashboard.bind_addr", "Dashboard address", "text")
+    dash.push(a.field_row("Password", "", "dashboard.password", "Password", "password"))
+    dash.push(a.field_row("Queries kept in the log", "0 turns the log off, 10,000 is the most.", "dashboard.log_size", "Log size", "text"))
+    dash.push(a.switch_row("Show local", "What hemux answers itself and names of your own network in the pictures and top lists.", "dashboard.show_local"))
+    dash.push(row("Statistics", "Counters, top lists and pictures start again from zero.", btn("Clear statistics", "clear-stats", "", "", "", "")))
+    dash.push(row("Turn the dashboard off", "Only the config file can turn it on again.", btn("Turn off", "dash-off", "", "danger", "", "")))
+    h.push(panel("Dashboard", dash, "", ""))
+
+    let text = if a.toml_edit is .Some(t) { t.clone() } else { a.cfg.toml.clone() }
+    let err = if a.toml_err == "" { "" } else { "<p class=\"err\" role=\"alert\">${esc(a.toml_err)}</p>" }
+    h.push("<section class=\"panel\"><div class=\"panel-head\"><h2>Config file</h2><code class=\"dim\">${esc(a.cfg.path)}</code></div><div class=\"editor\"><pre id=\"hl\" aria-hidden=\"true\">${paint_toml(text)}</pre><textarea id=\"toml\" data-mirror=\"hl\" spellcheck=\"false\" aria-label=\"Config file\" wrap=\"off\">${esc(text)}</textarea></div>$err<div class=\"tools end\">${btn("Undo my edits", "toml-reset", "", "quiet", "", "")}${btn("Save the file", "toml-save", "", "primary", "", "")}</div></section>")
+    // Shown on phones only, where the menu has no room for it.
+    h.push("<div class=\"phone\">${row("Log out", "", btn("Log out", "logout", "", "", "out", ""))}</div></div>")
+    h
+}

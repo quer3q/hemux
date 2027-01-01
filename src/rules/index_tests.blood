@@ -1,0 +1,101 @@
+namespace hemux
+
+priv fn text_file(path: str, move text: std.bytes.Bytes) needs { std.sys.Fs } {
+    let done = try std.sys.Fs.write(path, text.view_of().to_vec())
+    assert done is .Ok(_)
+}
+
+/// One step on `list`.
+priv fn step_on(mut b: IndexBuild, mut list: Blocklist) -> BuildStep needs { std.sys.Fs } {
+    let cell = ListCell.of(std.mem.replace(mut list, Blocklist.empty()))
+    let step = b.step(mut cell)
+    cell.edit { l => std.mem.swap(mut l, mut list) }
+    cell.close()
+    step
+}
+
+priv fn build(move files: Vec<str>, mut list: Blocklist) -> (u64, Vec<ListResult>) needs { std.sys.Fs } {
+    let held = hit(list, "both.example")
+    let b = IndexBuild.start(move files, "/")
+    let steps: u64 = 0
+    loop {
+        steps += 1
+        match step_on(mut b, mut list) {
+            .Working => {
+                // Part by part, a name in both lists never stops being blocked.
+                if held { assert hit(list, "both.example") }
+            }
+            .Done => break
+            .Failed { why } => {
+                dbg(why)
+                assert false
+            }
+        }
+    }
+    let results = b.results.clone()
+    b.close()
+    (steps, results)
+}
+
+test "two lists with duplicates build in steps, load, swap and refuse a short file" {
+    provide { std.sys.MemFs } {
+        let one = std.bytes.Bytes.new()
+        for i in 0..50_000u64 { one.push_str("||host$i.example^\n") }
+        one.push_str("both.example\nold.example\n")
+        text_file("/one", move one)
+        let two = std.bytes.Bytes.new()
+        for i in 0..50_000u64 { two.push_str("0.0.0.0 host$i.example\n") }
+        two.push_str("@@||ok.host1.example^\n||ad-*.net^\nx.example$$popup\nboth.example")
+        text_file("/two", move two)
+
+        let list = Blocklist.empty()
+        let (steps, results) = build(["/one", "/two"], mut list)
+        assert steps > 300
+        assert results[0].rules == 50_002
+        assert results[1].rules == 50_003
+        assert results[1].ignored == 1
+        assert list.rules() == 50_004
+        assert hit(list, "a.host49999.example") && hit(list, "old.example") && hit(list, "ad-7.net")
+        assert !hit(list, "ok.host1.example")
+
+        let .Some(loaded) = load_index(index_path("/")) else {
+            assert false
+            return
+        }
+        assert loaded.rules() == 50_004 && loaded.pattern_count == 1
+        assert hit(loaded, "old.example") && !hit(loaded, "ok.host1.example")
+
+        let next = std.bytes.Bytes.new()
+        next.push_str("both.example\nnew.example\n")
+        text_file("/next", move next)
+        let (_, _) = build(["/next"], mut list)
+        assert list.rules() == 2
+        assert hit(list, "new.example") && !hit(list, "old.example") && !hit(list, "ad-7.net")
+
+        let whole = std.sys.Fs.read(index_path("/")) catch { _ => Vec.new() }
+        text_file(index_path("/"), std.bytes.Bytes.from_vec(whole.view_of()[..whole.len() - 1].to_vec()))
+        assert load_index(index_path("/")) is .None
+
+        let only = std.bytes.Bytes.new()
+        only.push_str("@@||ok.example^\n")
+        text_file("/only", move only)
+        let fresh = Blocklist.empty()
+        let (_, _) = build(["/only"], mut fresh)
+        let restarted = load_index(index_path("/"))
+        assert restarted is .Some(l) && l.rules() == 1
+
+        let b = IndexBuild.start(["/gone"], "/")
+        assert step_on(mut b, mut list) is .Failed { .. }
+        assert list.rules() == 2
+        b.close()
+
+        let text = std.bytes.Bytes.new()
+        for i in 0..2000u64 { text.push_str("||host$i.example^\n") }
+        text_file("/changing", move text)
+        let b = IndexBuild.start(["/changing"], "/")
+        assert step_on(mut b, mut list) is .Working
+        text_file("/changing", std.bytes.Bytes.from_vec(std.sys.Fs.read("/one") catch { _ => Vec.new() }))
+        assert step_on(mut b, mut list) is .Failed { .. }
+        b.close()
+    }
+}

@@ -1,0 +1,45 @@
+namespace hemux
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.Threads.Live, quic.Native, std.os.Libc, Tls, Assets } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            log("usage: hemux <config.toml>")
+            return 1
+        }
+        let (cfg, warnings) = load_config(args[0]) catch {
+            ConfigError { msg } => {
+                log("config: $msg")
+                return 1
+            }
+            _ => {
+                log("cannot read config ${args[0]}")
+                return 1
+            }
+        }
+        for w in warnings { log("config: $w") }
+        // Left by a change that was not confirmed before hemux stopped.
+        let _ = try std.sys.Fs.remove("${args[0]}.new")
+        let bind = cfg.bind.text()
+        let upstreams = cfg.primary.len() + cfg.fallback.len()
+        let s = Server.open(move cfg, args[0]) catch {
+            std.sys.IoError { kind, .. } => {
+                log("cannot start on $bind: ${kind.message()}")
+                return 1
+            }
+            LinkError { why } => {
+                log(why)
+                return 1
+            }
+            _ => {
+                log("cannot set up TLS or QUIC")
+                return 1
+            }
+        }
+        if s.verbose { log("listening on $bind, $upstreams upstreams, ${s.list.read { l => l.rules() }} rules") }
+        if s.trust.use_test_root() { log("DNSSEC trusts the key in HEMUX_ROOT_DS instead of the root key; this is for tests only") }
+        s.run()
+        s.close()
+        1
+    }
+}

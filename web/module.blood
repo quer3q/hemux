@@ -1,0 +1,43 @@
+namespace web
+
+// The two exports. The module has no imports: state stays in a box behind a handle, and
+// everything the browser has to do comes back as commands.
+
+@export("start") pub fn start() -> u64 {
+    match std.hot.try_box_new(App {}) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+/// `msg` is "kind\0target\0value"; `now` is Unix ms and `tz` the browser's offset in minutes.
+/// Returns the length of the commands written to `out`, or 0.
+@export("event") pub fn event(handle: u64, msg: [u8], now: f64, tz: i32, width: u32, flags: u32, mut out: [u8]) -> u32 {
+    let first = msg.len
+    let second = msg.len
+    for i in 0..msg.len {
+        if msg[i] != 0 { continue }
+        if first == msg.len {
+            first = i
+        } else {
+            second = i
+            break
+        }
+    }
+    if second == msg.len { return 0 }
+    let kind = utf8_or_marks(msg[..first])
+    let target = utf8_or_marks(msg[first + 1..second])
+    let value = msg[second + 1..]
+    let cmds = std.hot.try_with_box_mut<App, str>(handle) { a =>
+        a.now = now.to_u64()
+        a.tz = tz.to_i64()
+        a.width = width.to_u64()
+        a.flags = flags
+        a.event(kind, target, value)
+        std.mem.take(mut a.cmds)
+    }
+    let .Some(cmds) = cmds else { return 0 }
+    if cmds.len() > out.len { return 0 }
+    for i in 0..cmds.len() { out[i] = cmds.byte(i) }
+    cmds.len().to_u32()
+}

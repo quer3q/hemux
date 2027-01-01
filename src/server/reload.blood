@@ -1,0 +1,356 @@
+namespace hemux
+
+priv const NONE: u64 = std.u64.MAX
+priv const ANSWERED: u64 = std.u64.MAX - 1
+/// `. NS IN` as a cache key: the question every new upstream must answer.
+priv const TEST_KEY: [u8; 6] = [0, 0, 2, 0, 1, 0]
+
+/// New settings on their way in: their sockets are open beside the old ones, which serve until
+/// every new upstream has answered a test query.
+linear struct Change {
+    cfg: Config,
+    /// One socket each when the address changed, else empty and the old one stays.
+    udp: Vec<std.os.Fd>,
+    tcp: Vec<std.os.Fd>,
+    /// The links of upstreams that are new, in list order.
+    fresh: Vec<Link>,
+    fresh_slots: Vec<u64>,
+    /// For each of `fresh`: the id of its test query, `NONE` before it, `ANSWERED` after.
+    asked: Vec<u64>,
+    /// For each new upstream: the old link it keeps, or `NONE` for the next of `fresh`.
+    from: Vec<u64>,
+    slots: Vec<u64>,
+    deadline: u64,
+    /// The dashboard connection that waits for the result, and whether the old settings return.
+    conn: u64,
+    back: bool,
+}
+
+fn Change.close(move c: Change, mut io: LinkIo) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll } {
+    let Change { udp, tcp, fresh, .. } = move c
+    udp.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    tcp.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    fresh.drain_with { move l => l.close(mut io) }
+}
+
+fn web_addr(c: Config) -> str {
+    match c.dashboard.bind {
+        .Some(a) => a.text(),
+        .None => "",
+    }
+}
+
+/// Differs when cached answers are not right any more.
+priv fn cache_key(c: Config) -> str { "${c.mode == .Recursive}|${c.dnssec}|${std.text.to_hex(c.dns64.clone())}" }
+
+/// Differs when sockets or upstreams must be opened again; everything else is applied as it is.
+fn restart_key(c: Config) -> str {
+    let k = "${c.bind.text()}|${c.data_dir}|${cache_key(c)}|${c.cache_max}|${c.min_ttl}|${c.dashboard.enabled}|${web_addr(c)}|${c.dashboard.password}"
+    for u in c.primary { k.push("|${u.url}") }
+    for u in c.fallback { k.push("|fallback ${u.url}") }
+    k
+}
+
+/// What needs no socket: rules, the log size, the look of the page. The list refresh sees new lists itself.
+fn Server.apply_live(mut s: Server, move cfg: Config) needs { std.sys.Clock, std.sys.Poll } {
+    // The extra DNS threads have the old settings: they end, and the load starts new ones.
+    s.dismiss(0)
+    s.blocking = cfg.blocking
+    // Also after a resize, which made a new cache.
+    s.cache.each { c =>
+        c.set_prefetch(cfg.prefetch)
+        c.set_serve_stale(cfg.serve_stale)
+    }
+    s.cfg = move cfg
+    if s.paused_until != 0 { s.cfg.blocking = false }
+}
+
+/// Blocking is off for `minutes`.
+fn Server.pause(mut s: Server, minutes: u64, now: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    let minutes = std.num.clamp(minutes, 1, 10_080)
+    s.dismiss(0)
+    s.paused_until = now + minutes * 60_000 * MS
+    s.cfg.blocking = false
+    s.note(.Other, "blocking paused for $minutes minutes")
+}
+
+fn Server.resume(mut s: Server) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
+    if s.paused_until == 0 { return }
+    s.dismiss(0)
+    s.paused_until = 0
+    s.cfg.blocking = s.blocking
+    s.note(.Other, "blocking is on again")
+}
+
+/// Opens what `cfg` needs beside what runs. With `back` (the old settings return) or nothing to
+/// test, it is in use at once: true.
+fn Server.begin(mut s: Server, move cfg: Config, conn: u64, back: bool, now: u64) -> bool needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { Refused } {
+    let c = Change {
+        cfg: move cfg, udp: Vec.new_linear(), tcp: Vec.new_linear(), fresh: Vec.new_linear(),
+        fresh_slots: [], asked: [], from: [], slots: [], deadline: 0, conn, back,
+    }
+    if (try s.prepare(mut c, now)) is .Err(e) {
+        c.close(mut s.io)
+        fail e
+    }
+    if back || c.fresh.len_linear() == 0 {
+        s.take(move c, now)?
+        return true
+    }
+    c.deadline = now + std.num.max(c.cfg.timeout_ms, 1000) * MS
+    s.change.push_linear(move c)
+    false
+}
+
+/// The new settings take over. With the dashboard off nobody can keep them later, so the file is
+/// replaced first, here: when that fails, nothing changes.
+priv fn Server.take(mut s: Server, move c: Change, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } fails { Refused } {
+    if !c.back && !c.cfg.dashboard.enabled {
+        if (try std.sys.Fs.rename("${s.path}.new", s.path)) is .Err(std.sys.IoError { kind, .. }) {
+            c.close(mut s.io)
+            fail Refused { status: 500, why: "Cannot replace ${s.path}: ${kind.message()}. The file still has the old settings. Nothing changed." }
+        }
+    }
+    s.switch(move c, now)
+}
+
+fn any_address(a: std.sys.SocketAddr) -> bool {
+    let ip = a.ip().text()
+    ip == "0.0.0.0" || ip == "::"
+}
+
+/// The system refuses one address beside every address on the same port, and the old socket must
+/// serve until the new one is open.
+fn same_port(path: str, key: str, old: std.sys.SocketAddr, new: std.sys.SocketAddr) fails { Refused } {
+    if old.port() == new.port() && (any_address(old) || any_address(new)) {
+        fail Refused { status: 400, why: "$key: hemux cannot change between ${old.text()} and ${new.text()} while it runs, because the port is the same. Change it in $path and restart hemux. Nothing changed." }
+    }
+}
+
+fn cannot_listen(addr: std.sys.SocketAddr, kind: std.sys.IoKind) -> Refused {
+    Refused { status: 400, why: "Cannot listen on ${addr.text()}: ${kind.message()}. Nothing changed." }
+}
+
+/// Step 1: the new sockets and links, while nothing of the running server changes.
+priv fn Server.prepare(mut s: Server, mut c: Change, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs } fails { Refused } {
+    if c.cfg.data_dir != s.cfg.data_dir && !((try std.sys.Fs.stat(c.cfg.data_dir)) is .Ok(st) && st.kind is .Dir) {
+        fail Refused { status: 400, why: "server.data_dir: ${c.cfg.data_dir} is not a folder. Make it first. Nothing changed." }
+    }
+    if c.cfg.bind.text() != s.cfg.bind.text() {
+        same_port(s.path, "server.bind_addr", s.cfg.bind, c.cfg.bind)?
+        let (udp, tcp) = dns_listen(c.cfg.bind) catch { std.sys.IoError { kind, .. } => fail cannot_listen(c.cfg.bind, kind) }
+        c.udp.push_linear(move udp)
+        c.tcp.push_linear(move tcp)
+    }
+    let old = upstreams_of(s.cfg)
+    let new = upstreams_of(c.cfg)
+    if s.io.tls is .None && (new.any { u => u.protocol == .Https }) { s.io.tls = Tls.ctx() }
+    for i in 0..new.len() {
+        // A link keeps its place as first or later upstream: the first one is kept connected.
+        let kept = loop (j: u64 = 0) {
+            if j >= old.len() { break NONE }
+            if old[j].url == new[i].url && (i == 0) == (j == 0) && !c.from.contains(j) { break j }
+            continue(j + 1)
+        }
+        c.from.push(kept)
+        if kept != NONE {
+            c.slots.push(s.slots[kept])
+            continue
+        }
+        // 32 upstreams at most on each side, so one of the 64 slots is free.
+        let slot = loop (n: u64 = 0) {
+            if !s.slots.contains(n) && !c.slots.contains(n) { break n }
+            continue(n + 1)
+        }
+        let link = Link.open(new[i], mut s.io, TOKEN_LINK + slot * LINK_SLOTS, now, i == 0) catch {
+            LinkError { why } => fail Refused { status: 400, why: "Upstream ${new[i].url}: $why. Nothing changed." },
+        }
+        c.fresh.push_linear(move link)
+        c.fresh_slots.push(slot)
+        c.asked.push(NONE)
+        c.slots.push(slot)
+    }
+}
+
+/// What is wrong with the answer `body` to the test query; empty when it is a good one.
+priv fn test_answer(move body: std.bytes.Bytes) -> str {
+    if !answers_key(body, TEST_KEY) || (try scan(mut body, 0)) is .Err(_) { return "a message that is no DNS answer to it" }
+    match body.byte(3) & 0x0F {
+        0 => "",
+        2 => "SERVFAIL",
+        5 => "REFUSED",
+        code => "the error code $code",
+    }
+}
+
+/// An event on a socket that is no running link's: one of the links under test, or a closed one.
+fn Server.change_event(mut s: Server, slot: u64, sub: u64, ev: std.sys.PollEvent, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    if s.change.len_linear() == 0 { return }
+    if (s.change[0].fresh_slots.find_index { x => x == slot }) is .Some(k) { s.change[0].fresh[k].receive(sub, ev, mut s.io, now) }
+}
+
+/// The next timer of the links under test.
+fn Server.change_timer(s: Server) -> u64 needs { quic.Native } {
+    if s.change.len_linear() == 0 { return std.u64.MAX }
+    let next = s.change[0].deadline
+    for k in 0..s.change[0].fresh.len_linear() { next = std.num.min(next, s.change[0].fresh[k].next_expiry()) }
+    next
+}
+
+/// Moves the test of new upstreams on. True when it ended, with the new settings in use or refused.
+fn Server.change_step(mut s: Server, now: u64) -> bool needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    if s.change.len_linear() == 0 { return false }
+    let why = ""
+    let left: u64 = 0
+    for k in 0..s.change[0].fresh.len_linear() {
+        // Sending moves a protocol on, so the events are read again after it.
+        for _ in 0..2u64 {
+            while s.change[0].fresh[k].next_event() is .Some(ev) {
+                match move ev {
+                    .Answer { id, body } => {
+                        if id == s.change[0].asked[k] {
+                            let said = test_answer(move body)
+                            if said == "" { s.change[0].asked[k] = ANSWERED } else { why = "it answered the test query with $said" }
+                        }
+                    }
+                    .Failed { id } => { if id == s.change[0].asked[k] { why = "it did not answer a test query" } }
+                    .Closed { why: closed } => why = closed
+                }
+            }
+            if s.change[0].asked[k] == NONE && s.change[0].fresh[k].ready() {
+                let wire = std.mem.take(mut s.out)
+                upstream_query(TEST_KEY, mut wire)
+                let sent = s.change[0].fresh[k].ask(wire, mut s.io, now)
+                s.out = move wire
+                match sent {
+                    .Some(id) => s.change[0].asked[k] = id
+                    .None => why = "it cannot take a test query"
+                }
+            }
+            s.change[0].fresh[k].flush(mut s.io, now)
+        }
+        if s.change[0].asked[k] != ANSWERED { left += 1 }
+        if why == "" && left > 0 && now >= s.change[0].deadline { why = "it did not answer a test query in time" }
+        if why != "" {
+            why = "Upstream ${s.change[0].fresh[k].name}: $why. Nothing changed."
+            break
+        }
+    }
+    if why == "" && left > 0 { return false }
+    let .Ok(c) = try s.change.pop_linear() else { return false }
+    let conn = c.conn
+    let status: u16 = 400
+    if why == "" {
+        if (try s.take(move c, now)) is .Err(e) {
+            status = e.status
+            why = e.why
+        }
+    } else {
+        c.close(mut s.io)
+    }
+    // A change that went through was answered by `switch`.
+    if why != "" { s.tell(.Applied { conn, back: false, status, why, same: [] }) }
+    true
+}
+
+/// A cache with the new limits that keeps what fits.
+priv fn Server.resize_cache(mut s: Server, max: u64, min_ttl: u32) needs { std.sys.Random } {
+    let fresh = Caches.new(max, min_ttl) catch { _ => return }
+    // No extra thread runs: `switch` ended them, so nobody still has the old one.
+    s.cache.each { old =>
+        let keys = old.map.keys_view()
+        for i in 0..keys.len {
+            let entry = old.map.values_view()[i].clone()
+            fresh.parts[fresh.part(keys[i])].with_mutex { c => c.keep(keys[i], move entry) }
+        }
+    }
+    std.mem.replace(mut s.cache, move fresh).release()
+}
+
+/// Steps 2 and 3: the new sockets and links take over. Unless the old settings return (`back`), the page
+/// has a minute to keep them.
+priv fn Server.switch(mut s: Server, move c: Change, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    // They read the old socket.
+    s.dismiss(0)
+    let Change { cfg, udp, tcp, fresh, from, slots, conn, back, .. } = move c
+    let readable = std.sys.Interest.of(.Readable)
+    // The extra sockets are on the old address. The load makes new ones.
+    if udp.len_linear() > 0 { s.close_socks() }
+    udp.drain_with { move fd =>
+        let _ = try std.sys.Poll.deregister_fd(mut s.io.poller, s.udp.borrow())
+        let _ = try std.sys.Poll.register_fd(mut s.io.poller, fd.borrow(), token(TOKEN_UDP), readable)
+        std.sys.Net.close_quiet(std.mem.replace(mut s.udp, move fd))
+    }
+    // TCP clients of the old address keep their connections.
+    tcp.drain_with { move fd =>
+        let _ = try std.sys.Poll.deregister_fd(mut s.io.poller, s.tcp.borrow())
+        let _ = try std.sys.Poll.register_fd(mut s.io.poller, fd.borrow(), token(TOKEN_TCP), readable)
+        std.sys.Net.close_quiet(std.mem.replace(mut s.tcp, move fd))
+    }
+
+    // Link numbers change under the open questions: each is taken back from its link and asked again
+    // on the new ones. An answer held for another question came under settings that are gone.
+    let emptied = cache_key(cfg) != cache_key(s.cfg)
+    // Statistics follow the URL, also where the link itself is opened anew (`prepare`).
+    let old_urls = upstreams_of(s.cfg)
+    let same: Vec<u64> = []
+    for u in upstreams_of(cfg) {
+        same.push(loop (j: u64 = 0) {
+            if j >= old_urls.len() { break NONE }
+            if old_urls[j].url == u.url && !same.contains(j) { break j }
+            continue(j + 1)
+        })
+    }
+    for pi in 0..s.pending.len() {
+        s.pending[pi].by = same.find_index { j => j == s.pending[pi].by } ?? GONE
+
+        for a in std.mem.take(mut s.pending[pi].attempts) { s.links[a.link].cancel(a.id, mut s.io) }
+        s.pending[pi].tried = 0
+        if emptied && s.pending[pi].held { s.pending[pi].restart() }
+    }
+
+    // The links in their new order. A linear list gives up its items from the end only.
+    let old = std.mem.replace(mut s.links, Vec.new_linear())
+    let tags: Vec<u64> = []
+    for j in 0..old.len_linear() { tags.push(j) }
+    let drops: Vec<str> = []
+    let outage: Vec<u64> = []
+    let turned: Vec<Link> = Vec.new_linear()
+    for i in 0..from.len() {
+        drops.push(if from[i] == NONE { "" } else { s.drops[from[i]].clone() })
+        outage.push(if from[i] == NONE { 0 } else { s.outage[from[i]] })
+        let at = from[from.len() - 1 - i]
+        if at == NONE {
+            if (try fresh.pop_linear()) is .Ok(l) { turned.push_linear(move l) }
+        } else if (tags.find_index { t => t == at }) is .Some(p) {
+            let _ = try tags.swap_remove(p)
+            if (try old.swap_remove(p)) is .Ok(l) { turned.push_linear(move l) }
+        }
+    }
+    while (try turned.pop_linear()) is .Ok(l) { s.links.push_linear(move l) }
+    turned.drain_with { move l => l.close(mut s.io) }
+    fresh.drain_with { move l => l.close(mut s.io) }
+    old.drain_with { move l => l.close(mut s.io) }
+    s.slots = move slots
+    s.drops = move drops
+    s.outage = move outage
+    if emptied { s.cache.each { c => c.map.clear() } }
+    if cfg.cache_max != s.cfg.cache_max || cfg.min_ttl != s.cfg.min_ttl { s.resize_cache(cfg.cache_max, cfg.min_ttl) }
+    let moved = cfg.data_dir != s.cfg.data_dir
+    s.apply_live(move cfg)
+    if moved {
+        // The lists of the new folder; what is missing there is downloaded.
+        let lists = Lists.open(s.cfg, mut s.list, now)
+        std.mem.replace(mut s.lists, move lists).close(mut s.io)
+    }
+    s.advance_idle(now)
+
+    // The UI thread remaps its statistics, starts the minute to confirm and answers the page.
+    s.tell(.Applied { conn, back, status: 200, why: "", same })
+    if !s.cfg.dashboard.enabled && s.ui.len_linear() == 1 {
+        s.note(.Config, "config changed, the dashboard is off")
+        s.flush()
+        // It sends its last answers and ends.
+        s.ui[0].ending = true
+    }
+}

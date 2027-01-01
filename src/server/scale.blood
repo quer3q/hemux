@@ -1,0 +1,73 @@
+namespace hemux
+
+// How many DNS threads run, and the limit on client queries. The numbers and the rules are here;
+// `worker.blood` is what an extra thread does and how the main thread starts and ends it.
+
+/// Threads at most, the dashboard's included; fewer when the system gives hemux fewer CPUs.
+const MAX_THREADS: u64 = 8
+/// A DNS thread should be busy this much of the time, in percent. One more starts above it.
+priv const SCALE_TARGET: u64 = 70
+/// A thread ends only when the others would then be less busy than this, so the count does not flap.
+priv const SCALE_KEEP: u64 = 50
+/// With fewer queries a second there is one DNS thread, whatever keeps it busy (a list refresh, say).
+priv const SCALE_MIN_QPS: u64 = 2000
+/// The load is measured over this long: a new thread runs a quarter second after it is needed.
+const SCALE_WINDOW_NS: u64 = 250 * MS
+/// A thread ends when it was not needed for this long.
+const SCALE_CALM_NS: u64 = 30_000 * MS
+/// See `with_spin`.
+priv const LOCK_TRIES: u64 = 200
+/// The event list says at most this often that queries were dropped.
+const DROP_NOTE_NS: u64 = 60_000 * MS
+
+/// The DNS threads the load asks for: queries a second times the CPU time of one, over the target
+/// load of a thread. `load` is that product in percent of one thread (the time the DNS threads did
+/// not wait), `threads` run now, `limit` is the most there may be.
+pub fn threads_wanted(load: u64, qps: u64, threads: u64, limit: u64) -> u64 {
+    if qps < SCALE_MIN_QPS { return 1 }
+    let want = (load + SCALE_TARGET - 1) / SCALE_TARGET
+    // Every thread is busy all the time: how much more would come is not known, so the count doubles.
+    if load >= threads * 95 { want = std.num.max(want, threads * 2) }
+    if want > threads { return std.num.min(want, limit) }
+    std.num.clamp((load + SCALE_KEEP - 1) / SCALE_KEEP, 1, threads)
+}
+
+/// The CPUs of a cgroup `cpu.max` line such as `150000 100000`, rounded up; `.None` for `max` or no limit.
+pub fn quota_cpus(line: str) -> Option<u64> {
+    let words = std.text.split_whitespace(line)
+    if words.len() != 2 { return .None }
+    let quota: Option<u64> = try std.num.parse_u64(words[0])
+    let period: Option<u64> = try std.num.parse_u64(words[1])
+    let (quota, period) = (quota?, period?)
+    if period == 0 { return .None }
+    .Some(std.num.max((quota + period - 1) / period, 1))
+}
+
+/// Takes one query at `now` out of a bucket that holds one second's worth of `rate` queries and
+/// fills steadily. `full_at` is when the bucket is full again; the new value, or `.None` when it is empty.
+pub fn rate_take(full_at: u64, now: u64, rate: u64) -> Option<u64> {
+    let next = std.num.max(full_at, now) + 1000 * MS / rate
+    if next - now > 1000 * MS { .None } else { .Some(next) }
+}
+
+/// Whether a client query may be answered under `[server] rate_limit`. One bucket for all threads.
+fn rate_allows(bucket: Shared<Atomic<u64>>, rate: u64, now: u64) -> bool {
+    if rate == 0 { return true }
+    bucket.with { a =>
+        loop {
+            let full_at = a.load(.Relaxed)
+            let .Some(next) = rate_take(full_at, now, rate) else { break false }
+            if a.compare_exchange(full_at, next, .Relaxed, .Relaxed).1 { break true }
+        }
+    }
+}
+
+/// `with_mutex` for a lock every query takes. It is held for well under a microsecond, so a
+/// thread that finds it taken tries again at once: sleeping and being woken would cost more than
+/// the query. After `LOCK_TRIES` it waits like any other.
+fn with_spin<T: ?Discard + std.Portable, R: ?Discard>(m: Shared<Mutex<T>>, f: (mut T) -> R from { f }) -> R {
+    for _ in 0..LOCK_TRIES {
+        if m.try_with_mutex(f) is .Some(r) { return r }
+    }
+    m.with_mutex(f)
+}

@@ -1,0 +1,322 @@
+namespace hemux
+
+pub const MAX_PATTERNS: u64 = 1000
+// shortcut: exceptions are swapped whole and kept in 256 KB, raise it if a real list needs more.
+pub const MAX_EXCEPTIONS: u64 = 32_768
+
+priv const ANYWHERE: u8 = 0
+priv const LABEL: u8 = 1
+priv const NAME: u8 = 2
+priv const AT_END: u8 = 4
+
+/// What list text parses into. `patterns` holds one record each: flags, length, text.
+pub struct Rules {
+    pub hashes: Vec<u64> = [],
+    pub exceptions: Vec<u64> = [],
+    pub patterns: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub pattern_count: u64 = 0,
+    pub rules: u64 = 0,
+    pub ignored: u64 = 0,
+    /// Patterns and exceptions left out because their set was full.
+    pub dropped: u64 = 0,
+}
+
+/// Parses one line of a blocklist or one `block`/`allow` entry: AdGuard's syntax or a hosts line.
+pub fn parse_rule(line: [u8], mut into: Rules) {
+    let from: u64 = 0
+    let to = line.len
+    while from < to && line[from] <= ' ' { from += 1 }
+    // A comment after a rule, as hosts files have.
+    for i in from + 1..to {
+        if line[i] == '#' && line[i - 1] <= ' ' {
+            to = i
+            break
+        }
+    }
+    while to > from && line[to - 1] <= ' ' { to -= 1 }
+    if from == to { return }
+    let text = line[from..to]
+    if text[0] == '!' || (text[0] == '[' && text[text.len - 1] == ']') { return }
+    if text[0] == '#' {
+        if is_browser_rule(text) { into.ignored += 1 }
+        return
+    }
+    if blank_at(text, 0) < text.len { hosts_line(text, mut into) } else { adguard_rule(text, mut into) }
+}
+
+/// `##.ad`, `#@#x` and the like; any other line starting with `#` is a comment.
+priv fn is_browser_rule(t: [u8]) -> bool {
+    if t.len < 3 { return false }
+    if t[1] == '@' || t[1] == '?' || t[1] == '$' || t[1] == '%' { return t[2] == '#' || t[2] == '@' || t[2] == '?' }
+    t[1] == '#' && t[2] != '#' && t[2] > ' ' && t[2] != '-' && t[2] != '='
+}
+
+priv fn blank_at(t: [u8], from: u64) -> u64 {
+    let i = from
+    while i < t.len && t[i] > ' ' { i += 1 }
+    i
+}
+
+priv fn hosts_line(text: [u8], mut into: Rules) {
+    let end = blank_at(text, 0)
+    let first = text[..end]
+    let sink = same(first, b"0.0.0.0") || same(first, b"127.0.0.1") || same(first, b"::") || same(first, b"::1")
+    if !sink {
+        into.ignored += 1
+        return
+    }
+    let at = end
+    let wire = [0u8; 256]
+    while at < text.len {
+        if text[at] <= ' ' {
+            at += 1
+            continue
+        }
+        let stop = blank_at(text, at)
+        let n = domain_wire(text[at..stop], mut wire)
+        if n == 0 || wire[0].to_u64() + 2 == n || usual_hosts_name(wire[..n]) {
+            into.ignored += 1
+        } else {
+            into.hashes.push(name_hash(wire[..n]))
+            into.rules += 1
+        }
+        at = stop
+    }
+}
+
+/// The names with a dot that every hosts file has.
+priv fn usual_hosts_name(wire: [u8]) -> bool {
+    same(wire, b"\x09localhost\x0blocaldomain\x00") || same(wire, b"\x0alocalhost4\x0clocaldomain4\x00")
+        || same(wire, b"\x0alocalhost6\x0clocaldomain6\x00") || same(wire, b"\x010\x010\x010\x010\x00")
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool { a.len == b.len && a.eq(b) }
+
+priv fn has(t: [u8], c: u8) -> bool {
+    for i in 0..t.len {
+        if t[i] == c { return true }
+    }
+    false
+}
+
+/// Everything not understood is counted as ignored, never guessed.
+priv fn adguard_rule(text: [u8], mut into: Rules) {
+    if !take_rule(text, mut into) { into.ignored += 1 }
+}
+
+priv fn take_rule(text: [u8], mut into: Rules) -> bool {
+    let exception = text.len > 2 && text[0] == '@' && text[1] == '@'
+    let from: u64 = if exception { 2 } else { 0 }
+    let to = text.len
+    let denyallow: u64 = 0
+    let denyallow_end: u64 = 0
+    for i in from..text.len {
+        if text[i] == '$' {
+            to = i
+            break
+        }
+    }
+    if to < text.len {
+        if exception { return false }
+        let at = to + 1
+        while at <= text.len {
+            let stop = at
+            while stop < text.len && text[stop] != ',' { stop += 1 }
+            let option = text[at..stop]
+            if option.len > 10 && same(option[..10], b"denyallow=") {
+                denyallow = at + 10
+                denyallow_end = stop
+            } else if !same(option, b"important") {
+                return false
+            }
+            at = stop + 1
+        }
+    }
+    let anchor = ANYWHERE
+    if to - from >= 2 && text[from] == '|' && text[from + 1] == '|' {
+        anchor = LABEL
+        from += 2
+    } else if to > from && text[from] == '|' {
+        anchor = NAME
+        from += 1
+    }
+    let caret = false
+    let ended = false
+    while to > from && (text[to - 1] == '^' || text[to - 1] == '|') {
+        if text[to - 1] == '^' { caret = true }
+        ended = true
+        to -= 1
+    }
+    if from == to || to - from > 253 { return false }
+    let body = text[from..to]
+    // `*.name` is the same as `name`: it and its subdomains.
+    // Before the `*.` is dropped: `@@||*.name^` must not unblock the name itself.
+    if exception && has(body, '*') { return false }
+    if body.len > 2 && body[0] == '*' && body[1] == '.' && anchor != NAME && !has(body[2..], '*') { body = body[2..] }
+    if !valid_names(text[denyallow..denyallow_end]) { return false }
+    let star = has(body, '*')
+    let open = (!ended && body[body.len - 1] == '.') || (anchor == ANYWHERE && body[0] == '.')
+    if star || open {
+        if exception { return false }
+        let flags = anchor | (if ended { AT_END } else { 0 })
+        if !add_pattern(flags, body, mut into) { return false }
+        add_denyallow(text[denyallow..denyallow_end], mut into)
+        return true
+    }
+    let wire = [0u8; 256]
+    let n = domain_wire(body, mut wire)
+    if n == 0 { return false }
+    // A single word is a rule only as `||word^`.
+    if wire[0].to_u64() + 2 == n && !(anchor == LABEL && caret) { return false }
+    if exception {
+        add_exception(wire[..n], mut into)
+    } else {
+        into.hashes.push(name_hash(wire[..n]))
+        into.rules += 1
+        add_denyallow(text[denyallow..denyallow_end], mut into)
+    }
+    true
+}
+
+priv fn add_exception(wire: [u8], mut into: Rules) {
+    if into.exceptions.len() >= MAX_EXCEPTIONS {
+        into.dropped += 1
+        into.ignored += 1
+        return
+    }
+    into.exceptions.push(name_hash(wire))
+    into.rules += 1
+}
+
+/// Whether every name of `a|b|c` is a domain; true for an empty text.
+priv fn valid_names(names: [u8]) -> bool {
+    let wire = [0u8; 256]
+    let start: u64 = 0
+    for i in 0..names.len + 1 {
+        if i == names.len || names[i] == '|' {
+            if names.len > 0 && domain_wire(names[start..i], mut wire) == 0 { return false }
+            start = i + 1
+        }
+    }
+    true
+}
+
+priv fn add_denyallow(names: [u8], mut into: Rules) {
+    let wire = [0u8; 256]
+    let start: u64 = 0
+    for i in 0..names.len + 1 {
+        if i == names.len || names[i] == '|' {
+            let n = domain_wire(names[start..i], mut wire)
+            if n > 0 && into.exceptions.len() < MAX_EXCEPTIONS { into.exceptions.push(name_hash(wire[..n])) }
+            start = i + 1
+        }
+    }
+}
+
+priv fn add_pattern(flags: u8, body: [u8], mut into: Rules) -> bool {
+    let record = [0u8; 256]
+    let letters = false
+    for i in 0..body.len {
+        let c = body[i]
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            letters = true
+        } else if c != '-' && c != '_' && c != '.' && c != '*' {
+            return false
+        }
+        record[i] = c
+    }
+    // `||*^` would block everything.
+    if !letters { return false }
+    let have = into.patterns.view_of()
+    let at: u64 = 0
+    while at + 2 <= have.len {
+        let next = at + 2 + have[at + 1].to_u64()
+        if have[at] == flags && next <= have.len && same(have[at + 2..next], record[..body.len]) {
+            into.rules += 1
+            return true
+        }
+        at = next
+    }
+    if into.pattern_count >= MAX_PATTERNS {
+        into.dropped += 1
+        return false
+    }
+    into.patterns.push_byte(flags)
+    into.patterns.push_byte(body.len.to_u8())
+    into.patterns.push_bytes(record[..body.len])
+    into.pattern_count += 1
+    into.rules += 1
+    true
+}
+
+/// Whether one of `patterns` matches `name`, given as dotted lowercase text.
+pub fn patterns_match(patterns: [u8], name: [u8]) -> bool {
+    // Which letter pairs the name has, so that most patterns are dismissed without a scan.
+    let pairs = [0u64; 16]
+    for i in 1..name.len {
+        let bit = pair_bit(name[i - 1], name[i])
+        pairs[bit >> 6] |= 1 << (bit & 63)
+    }
+    let at: u64 = 0
+    while at + 2 <= patterns.len {
+        let flags = patterns[at]
+        let next = at + 2 + patterns[at + 1].to_u64()
+        if next > patterns.len { return false }
+        let pat = patterns[at + 2..next]
+        let tail = (flags & AT_END) == 0
+        let anchor = flags & 3
+        let possible = true
+        for i in 1..pat.len {
+            if pat[i - 1] != '*' && pat[i] != '*' {
+                let bit = pair_bit(pat[i - 1], pat[i])
+                possible = (pairs[bit >> 6] & (1 << (bit & 63))) != 0
+                break
+            }
+        }
+        if !possible {
+            at = next
+            continue
+        }
+        if anchor == LABEL {
+            for from in 0..name.len {
+                if (from == 0 || name[from - 1] == '.') && glob(pat, name, from, false, tail) { return true }
+            }
+        } else if glob(pat, name, 0, anchor == ANYWHERE, tail) {
+            return true
+        }
+        at = next
+    }
+    false
+}
+
+priv fn pair_bit(a: u8, b: u8) -> u64 { (a.to_u64() * 37 + b.to_u64()) & 1023 }
+
+/// `*` is any run of characters. `lead` lets the match start later than `from`, `tail` end early.
+priv fn glob(pat: [u8], text: [u8], from: u64, lead: bool, tail: bool) -> bool {
+    let p: u64 = 0
+    let t = from
+    let star = lead
+    let after_star: u64 = 0
+    let star_t = from
+    while true {
+        if p == pat.len {
+            if tail || t == text.len { return true }
+        } else if pat[p] == '*' {
+            p += 1
+            star = true
+            after_star = p
+            star_t = t
+            continue
+        } else if t < text.len && pat[p] == text[t] {
+            p += 1
+            t += 1
+            continue
+        }
+        if !star || star_t >= text.len { return false }
+        star_t += 1
+        t = star_t
+        p = after_star
+    }
+    false
+}

@@ -1,0 +1,270 @@
+namespace hemux
+
+pub const TYPE_A: u16 = 1
+pub const TYPE_NS: u16 = 2
+pub const TYPE_CNAME: u16 = 5
+pub const TYPE_SOA: u16 = 6
+pub const TYPE_PTR: u16 = 12
+pub const TYPE_AAAA: u16 = 28
+pub const TYPE_DNAME: u16 = 39
+pub const TYPE_OPT: u16 = 41
+pub const TYPE_RRSIG: u16 = 46
+pub const TYPE_NSEC: u16 = 47
+pub const TYPE_DNSKEY: u16 = 48
+pub const TYPE_NSEC3: u16 = 50
+pub const TYPE_ANY: u16 = 255
+
+pub const RCODE_FORMERR: u16 = 1
+pub const RCODE_SERVFAIL: u16 = 2
+pub const RCODE_NXDOMAIN: u16 = 3
+pub const RCODE_NOTIMP: u16 = 4
+pub const FLAG_AA: u16 = 0x0400
+pub const FLAG_TC: u16 = 0x0200
+
+/// The largest UDP answer (RFC 9715 safe size).
+pub const UDP_MAX: u64 = 1232
+
+pub const MAX_TTL: u32 = 86_400
+
+fn rd16(p: [u8], at: u64) -> u16 {
+    (p[at].to_u16() << 8) | p[at + 1].to_u16()
+}
+
+fn rd32(p: [u8], at: u64) -> u32 {
+    (rd16(p, at).to_u32() << 16) | rd16(p, at + 2).to_u32()
+}
+
+/// The offset after the name at `at`. A compression pointer ends the name, so nothing is followed.
+priv fn skip_name(p: [u8], at: u64) -> u64 fails { std.Malformed } {
+    loop (i: u64 = at) {
+        if i >= p.len() { fail std.Malformed { at: i } }
+        let n = p[i]
+        if n == 0 { break i + 1 }
+        if n >= 0xC0 {
+            if i + 2 > p.len() { fail std.Malformed { at: i } }
+            break i + 2
+        }
+        if n > 63 { fail std.Malformed { at: i } }
+        continue(i + 1 + n.to_u64())
+    }
+}
+
+/// One client question.
+pub struct Query {
+    pub id: u16,
+    pub flags: u16,
+    /// Name, type and class as the client sent them: the answer must echo the case.
+    pub question: std.bytes.Bytes,
+    /// The question in lowercase, then one byte with the DO and CD bits.
+    pub key: Vec<u8>,
+    pub qtype: u16,
+    pub qclass: u16,
+    pub edns: bool,
+    pub dnssec_ok: bool,
+    pub udp_max: u64,
+}
+
+/// The lowercase wire-format name of the question.
+pub fn Query.name(q: Query) -> [u8] {
+    q.key.view_of()[0..q.key.len() - 5]
+}
+
+/// Parses a query with exactly one question. The caller has checked QR and the opcode.
+pub fn parse_query(p: [u8]) -> Query fails { std.Malformed } {
+    if p.len() < 17 || rd16(p, 4) != 1 { fail std.Malformed { at: 4 } }
+    let end = loop (i: u64 = 12) {
+        if i >= p.len() || i > 12 + 254 { fail std.Malformed { at: i } }
+        let n = p[i]
+        if n == 0 { break i + 1 }
+        // A question name is never compressed.
+        if n > 63 { fail std.Malformed { at: i } }
+        continue(i + 1 + n.to_u64())
+    }
+    if end + 4 > p.len() { fail std.Malformed { at: end } }
+    let key: Vec<u8> = Vec.with_capacity(end + 4 - 12 + 1)
+    for i in 12..end {
+        // A length byte is at most 63, so it is never in 'A'..='Z'.
+        let c = p[i]
+        key.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    for i in end..end + 4 { key.push(p[i]) }
+    let flags = rd16(p, 2)
+    let edns = false
+    let dnssec_ok = false
+    let udp_max: u64 = 512
+    let records = rd16(p, 6).to_u64() + rd16(p, 8).to_u64() + rd16(p, 10).to_u64()
+    let at = end + 4
+    for _ in 0..records {
+        at = skip_name(p, at)?
+        if at + 10 > p.len() { fail std.Malformed { at } }
+        if rd16(p, at) == TYPE_OPT {
+            if edns { fail std.Malformed { at } }
+            edns = true
+            dnssec_ok = (p[at + 6] & 0x80) != 0
+            udp_max = std.num.clamp(rd16(p, at + 2).to_u64(), 512, UDP_MAX)
+        }
+        at += 10 + rd16(p, at + 8).to_u64()
+        if at > p.len() { fail std.Malformed { at } }
+    }
+    let bits: u8 = if dnssec_ok { 1 } else { 0 }
+    key.push(bits | (if (flags & 0x0010) != 0 { 2 } else { 0 }))
+    Query {
+        id: rd16(p, 0),
+        flags,
+        question: std.bytes.Bytes.from_vec(p[12..end + 4].to_vec()),
+        key: move key,
+        qtype: rd16(p, end),
+        qclass: rd16(p, end + 2),
+        edns,
+        dnssec_ok,
+        udp_max,
+    }
+}
+
+/// A header-only answer to a packet that has no usable question.
+pub fn header_reply(p: [u8], rcode: u16, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_bytes(p[0..2])
+    // Keeps the opcode and RD; sets QR and RA.
+    out.push_u16_be(0x8080 | (rd16(p, 2) & 0x7900) | rcode)
+    out.push_u64_be(0)
+}
+
+/// Appends a record that is owned by the question name.
+pub fn push_rr(mut out: std.bytes.Bytes, rtype: u16, ttl: u32, rdata: [u8]) {
+    out.push_u16_be(0xC00C)
+    out.push_u16_be(rtype)
+    out.push_u16_be(1)
+    out.push_u32_be(ttl)
+    out.push_u16_be(rdata.len().to_u16())
+    out.push_bytes(rdata)
+}
+
+/// An answer made here: `bits` is the rcode with FLAG_AA or FLAG_TC, `rrs` holds `count` records.
+pub fn local_reply(q: Query, bits: u16, count: u16, rrs: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_u16_be(q.id)
+    out.push_u16_be(0x8080 | (q.flags & 0x0110) | bits)
+    out.push_u16_be(1)
+    out.push_u16_be(count)
+    out.push_u16_be(0)
+    out.push_u16_be(if q.edns { 1 } else { 0 })
+    out.push_bytes(q.question)
+    out.push_bytes(rrs)
+    if q.edns {
+        out.push_byte(0)
+        out.push_u16_be(TYPE_OPT)
+        out.push_u16_be(UDP_MAX.to_u16())
+        out.push_u32_be(if q.dnssec_ok { 0x8000 } else { 0 })
+        out.push_u16_be(0)
+    }
+}
+
+/// What `scan` found in the records of a response.
+@derive(Copy)
+pub struct Scan {
+    /// The smallest TTL in the answer section, `std.u32.MAX` when it is empty.
+    pub min_ttl: u32,
+    /// The negative TTL from the first SOA in the authority section.
+    pub soa: Option<u32>,
+    /// Where the OPT record starts when it is the last record, else 0.
+    pub opt_at: u64,
+}
+
+/// Walks every record after the question and lowers each TTL to `new_ttl`, unless that is 0.
+pub fn scan(mut p: std.bytes.Bytes, new_ttl: u32) -> Scan fails { std.Malformed } {
+    if p.len() < 12 || rd16(p, 4) != 1 { fail std.Malformed { at: 4 } }
+    let answers = rd16(p, 6).to_u64()
+    let authority_end = answers + rd16(p, 8).to_u64()
+    let records = authority_end + rd16(p, 10).to_u64()
+    let found = Scan { min_ttl: std.u32.MAX, soa: .None, opt_at: 0 }
+    let at = skip_name(p, 12)? + 4
+    if at > p.len() { fail std.Malformed { at } }
+    for i in 0..records {
+        let start = at
+        at = skip_name(p, at)?
+        if at + 10 > p.len() { fail std.Malformed { at } }
+        let rtype = rd16(p, at)
+        let ttl = rd32(p, at + 4)
+        let rdlen = rd16(p, at + 8).to_u64()
+        let ttl_at = at + 4
+        at += 10 + rdlen
+        if at > p.len() { fail std.Malformed { at } }
+        if rtype == TYPE_OPT {
+            // Only the additional section may hold it: `reply` takes one off that count.
+            if i < authority_end { fail std.Malformed { at: start } }
+            if i + 1 == records { found.opt_at = start }
+            continue
+        }
+        if i < answers { found.min_ttl = std.num.min(found.min_ttl, ttl) }
+        if rtype == TYPE_SOA && i >= answers && i < authority_end && rdlen >= 22 && found.soa is .None {
+            found.soa = .Some(std.num.min(ttl, rd32(p, at - 4)))
+        }
+        // A record that had less time than the rest keeps it.
+        if new_ttl > 0 && new_ttl < ttl {
+            p.set(ttl_at, (new_ttl >> 24).to_u8())
+            p.set(ttl_at + 1, (new_ttl >> 16).to_u8())
+            p.set(ttl_at + 2, (new_ttl >> 8).to_u8())
+            p.set(ttl_at + 3, new_ttl.to_u8())
+        }
+    }
+    found
+}
+
+/// Whether `resp` is a DoH answer (DNS id 0) to the question in `key`.
+pub fn answers_key(resp: [u8], key: [u8]) -> bool {
+    if key.is_empty() { return false }
+    let qlen = key.len() - 1
+    resp.len() >= 12 + qlen && rd16(resp, 0) == 0 && (resp[2] & 0x80) != 0 && rd16(resp, 4) == 1
+        && resp[12..12 + qlen].eq(key[0..qlen])
+}
+
+/// The query sent upstream for `key`: id 0, RD and AD set, an OPT record with the client's DO bit.
+pub fn upstream_query(key: [u8], mut out: std.bytes.Bytes) {
+    let bits = key[key.len() - 1]
+    out.clear()
+    out.push_u16_be(0)
+    out.push_u16_be(0x0120 | (if (bits & 2) != 0 { 0x0010 } else { 0 }))
+    out.push_u16_be(1)
+    out.push_u32_be(0)
+    out.push_u16_be(1)
+    out.push_bytes(key[0..key.len() - 1])
+    out.push_byte(0)
+    out.push_u16_be(TYPE_OPT)
+    out.push_u16_be(4096)
+    out.push_u32_be(if (bits & 1) != 0 { 0x8000 } else { 0 })
+    out.push_u16_be(0)
+}
+
+/// Turns the upstream or cached response `resp` into the answer for `q`, at most `max` bytes.
+/// A cached one gets `ttl` on every record; 0 keeps the upstream's TTLs.
+pub fn reply(resp: [u8], q: Query, ttl: u32, max: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_bytes(resp)
+    let found = scan(mut out, ttl) catch { _ => {
+        local_reply(q, RCODE_SERVFAIL, 0, b"", mut out)
+        return
+    } }
+    if out.len() < 12 + q.question.len() {
+        local_reply(q, RCODE_SERVFAIL, 0, b"", mut out)
+        return
+    }
+    let flags = rd16(resp, 2)
+    // AD is only for a client that asked with DO or AD (RFC 6840 5.8).
+    let ad: u16 = if q.dnssec_ok || (q.flags & 0x0020) != 0 { 0x0020 } else { 0 }
+    let shaped = 0x8080 | (flags & 0x7A0F) | (flags & ad) | (q.flags & 0x0110)
+    out.set(0, (q.id >> 8).to_u8())
+    out.set(1, q.id.to_u8())
+    out.set(2, (shaped >> 8).to_u8())
+    out.set(3, shaped.to_u8())
+    for i in 0..q.question.len() { out.set(12 + i, q.question.byte(i)) }
+    if !q.edns && found.opt_at > 0 {
+        out.truncate(found.opt_at)
+        let extra = rd16(resp, 10) - 1
+        out.set(10, (extra >> 8).to_u8())
+        out.set(11, extra.to_u8())
+    }
+    if out.len() > max {
+        local_reply(q, (flags & 0x000F) | FLAG_TC, 0, b"", mut out)
+    }
+}

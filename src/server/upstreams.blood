@@ -1,0 +1,103 @@
+namespace hemux
+
+priv const CLOCK_LOG_NS: u64 = 600_000 * MS
+/// A link that is up again this soon was no outage: servers close idle connections every few minutes.
+priv const DROP_AFTER_NS: u64 = 3000 * MS
+/// In `Server.outage`: the drop is in the event list. 0: no outage; else the time it is put there.
+priv const REPORTED: u64 = 1
+
+/// Link `li` lost its connection: its requests move on and a new connection is scheduled.
+priv fn Server.link_down(mut s: Server, li: u64, why: str, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    if s.links[li].retry_at != 0 { return }
+    // Also said once for an upstream that never came up.
+    if s.verbose && (s.links[li].up || s.links[li].backoff_ns == 0) { log("upstream ${s.links[li].name} down: $why") }
+    s.drops[li] = why.clone()
+    s.links[li].down(now)
+    // Down again before it was up: the reconnect failed.
+    if s.outage[li] == 0 { s.outage[li] = now + DROP_AFTER_NS } else { s.report_drop(li) }
+    s.drop_attempts(li)
+    // A connection that worked is opened again at once: its questions wait for that.
+    if s.links[li].retry_at <= now { s.untry(li) }
+    s.advance_idle(now)
+}
+
+fn Server.reopen(mut s: Server, li: u64, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if s.links[li].reopen(mut s.io, now) { s.untry(li) } else { s.report_drop(li) }
+}
+
+/// The outage of link `li` goes into the event list, once.
+fn Server.report_drop(mut s: Server, li: u64) needs { std.sys.Clock } {
+    if s.outage[li] <= REPORTED { return }
+    s.outage[li] = REPORTED
+    s.event(.Drop, "upstream ${s.links[li].name} down: ${s.drops[li]}")
+}
+
+/// The drops that are due at `now`.
+fn Server.drop_timers(mut s: Server, now: u64) needs { std.sys.Clock } {
+    for li in 0..s.outage.len() {
+        if now >= s.outage[li] { s.report_drop(li) }
+    }
+}
+
+/// When the next drop is due.
+fn Server.drop_timer(s: Server) -> u64 {
+    let next = std.u64.MAX
+    for at in s.outage { if at > REPORTED { next = std.num.min(next, at) } }
+    next
+}
+
+/// Passes what link `li` reports to the questions it belongs to.
+priv fn Server.link_events(mut s: Server, li: u64, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    while s.links[li].next_event() is .Some(ev) {
+        match move ev {
+            .Answer { id, body } => s.attempt_done(li, id, true, move body, now)
+            .Failed { id } => s.attempt_done(li, id, false, std.bytes.Bytes.new(), now)
+            .Closed { why } => s.link_down(li, why, now)
+        }
+    }
+}
+
+/// Handles what link `li` has to say and sends what it has to send.
+priv fn Server.pump(mut s: Server, li: u64, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    let waiting = s.pending.len() > MAX_ASKED || s.starved
+    s.link_events(li, now)
+    s.links[li].flush(mut s.io, now)
+    if !s.links[li].clock_reason.is_empty() {
+        let reason = std.mem.take(mut s.links[li].clock_reason)
+        if s.links[li].clock_logged == 0 || now - s.links[li].clock_logged >= CLOCK_LOG_NS {
+            s.links[li].clock_logged = now
+            s.fault(.Clock, clock_line(s.links[li].name, reason, std.sys.Clock.wall()))
+        }
+    }
+    // Sending also moves the protocol on, so there may be new events.
+    s.link_events(li, now)
+    let came_up = !s.links[li].up && s.links[li].ready()
+    if came_up {
+        s.links[li].up = true
+        s.links[li].up_since = now
+        // A new handshake is a new chance: the mark of an earlier failure goes.
+        s.links[li].failed = false
+        if s.verbose { log("upstream ${s.links[li].name} up") }
+        // Only the end of an outage is an event, not the first connection or a routine reconnect.
+        if s.outage[li] == REPORTED { s.event(.Other, "upstream ${s.links[li].name} up") }
+        s.outage[li] = 0
+    }
+    // An answer frees a place for a question that waits for one.
+    if came_up || waiting { s.advance_idle(now) }
+}
+
+/// Pumps every link that has something to do.
+fn Server.pump_links(mut s: Server, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    // A pump can make another link dirty (a question moves on), so go round until all are clean.
+    loop {
+        let busy = false
+        for li in 0..s.links.len_linear() {
+            if s.links[li].dirty && s.links[li].retry_at == 0 {
+                s.links[li].dirty = false
+                busy = true
+                s.pump(li, now)
+            }
+        }
+        if !busy { break }
+    }
+}

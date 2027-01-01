@@ -1,0 +1,424 @@
+namespace web
+
+// Reads the binary answers of `GET /data` and `GET /cache`; the form is described in
+// src/dashboard/data.blood. A table that does not fit the bytes ends the reading.
+
+/// Span numbers below this: 1 `15m` to 4 `1w`; 0 means no span.
+pub const SPANS: u64 = 5
+/// Span `all`: everything since hemux started. Only `sum`, `names`, `map`, `who` and `total`.
+pub const ALL: u64 = 5
+pub const HEAT_SLOTS: u64 = 672
+pub const BANDS: u64 = 12
+pub const LOG_NAME: u64 = 93
+
+pub struct Info {
+    pub started: u64,
+    pub rss: u64,
+    pub peak: u64,
+    pub log_seq: u64,
+    pub cache_len: u64,
+    pub cache_max: u64,
+    pub paused_s: u64,
+    pub confirm_s: u64,
+    pub log_size: u64,
+    pub rules: u64,
+    pub list_bytes: u64,
+    pub cache_bytes: u64,
+    pub stats_bytes: u64,
+    pub log_bytes: u64,
+    pub cpu_permille: u64,
+    /// 1: a client that is not loopback was counted.
+    pub flags: u64,
+    pub listen: str,
+    pub refresh: str,
+}
+
+pub struct Up {
+    pub queries: u64,
+    pub failures: u64,
+    pub latency_us: u64,
+    pub up: bool,
+    pub url: str,
+    pub note: str,
+}
+
+/// Slots of span 1 `15m` to 4 `1w`, and how long one slot is.
+pub fn span_slots(s: u64) -> u64 { match s { 1 => 90, 2 => 60, 3 => 96, _ => 84 } }
+pub fn span_step(s: u64) -> u64 { match s { 1 => 10_000, 2 => 60_000, 3 => 900_000, _ => 7_200_000 } }
+
+/// A name and how often it was asked. `ctop` carries only the total, `count`.
+pub struct Name {
+    pub blocked: bool,
+    pub flags: u64,
+    pub count: u64,
+    pub upstream: u64 = 0,
+    pub cached: u64 = 0,
+    pub own: u64 = 0,
+    pub stops: u64 = 0,
+    pub name: str,
+}
+
+/// The queries of one slot; `upstream()` is what the other parts leave.
+pub struct Count {
+    pub q: u64 = 0,
+    pub b: u64 = 0,
+    pub cached: u64 = 0,
+    pub own: u64 = 0,
+    pub failed: u64 = 0,
+    pub bytes_in: u64 = 0,
+    pub bytes_out: u64 = 0,
+}
+
+pub fn Count.upstream(c: Count) -> u64 {
+    let other = c.b + c.cached + c.own + c.failed
+    if c.q > other { c.q - other } else { 0 }
+}
+
+/// Response times of one upstream in one slot (0 = oldest).
+pub struct Rt {
+    pub slot: u64,
+    pub upstream: u64,
+    pub answered: u64,
+    pub p50_us: u64,
+    pub p99_us: u64,
+}
+
+/// One upstream over a whole span; `cached_nx` counts only in the first one.
+pub struct Sum {
+    pub answers: u64,
+    pub nx: u64,
+    pub bad: u64,
+    pub failed: u64,
+    pub asked: u64,
+    pub p50_us: u64,
+    pub p99_us: u64,
+    pub cached_nx: u64,
+}
+
+/// One client that is not loopback over a span.
+pub struct Who {
+    pub addr: str,
+    pub hi: u64,
+    pub lo: u64,
+    pub upstream: u64,
+    pub cached: u64,
+    pub own: u64,
+    pub b: u64,
+}
+
+/// What is known of one span. A table is here when its `_at` (hemux's time of that answer) is not 0.
+pub struct SpanData {
+    pub count: Vec<Count> = [],
+    pub count_at: u64 = 0,
+    /// 24 numbers per slot: 12 cache bands, 12 upstream bands.
+    pub bands: Vec<u64> = [],
+    pub bands_at: u64 = 0,
+    pub rt: Vec<Rt> = [],
+    pub rt_at: u64 = 0,
+    /// In the order of the table `ups`.
+    pub sum: Vec<Sum> = [],
+    pub sum_at: u64 = 0,
+    pub names: Vec<Name> = [],
+    pub names_at: u64 = 0,
+    /// `map.<span>`. In an answer it looks like `names`: `take_spans` tells them apart.
+    pub map: Vec<Name> = [],
+    pub map_at: u64 = 0,
+    pub who: Vec<Who> = [],
+    pub who_at: u64 = 0,
+}
+
+pub fn no_spans() -> Vec<SpanData> {
+    let v: Vec<SpanData> = []
+    for _ in 0..ALL + 1 { v.push(SpanData {}) }
+    v
+}
+
+pub struct Event {
+    pub at: u64,
+    pub kind: u64,
+    pub text: str,
+}
+
+pub struct Row {
+    pub seq: u64,
+    pub at: u64,
+    pub took_us: u64,
+    pub qtype: u64,
+    /// 0 cache, 1 upstream, 2 blocked, 3 own answer, 4 failed.
+    pub result: u64,
+    pub upstream: u64,
+    pub rcode: u64,
+    pub inexact: bool,
+    pub name: str,
+    /// The client's address; 0:0 when unknown.
+    pub hi: u64,
+    pub lo: u64,
+}
+
+/// One client, counted since it was first seen or the statistics were cleared.
+pub struct Client {
+    pub addr: str,
+    pub hi: u64,
+    pub lo: u64,
+    pub q: u64,
+    pub b: u64,
+    pub last: u64,
+    /// The index of its `[[device]]`, 255 for none.
+    pub dev: u64,
+}
+
+pub struct ListRow {
+    pub rules: u64,
+    pub ignored: u64,
+    pub at: u64,
+    pub source: str,
+}
+
+pub struct Cached {
+    pub hits: u64,
+    pub ttl: u64,
+    pub left: i64,
+    pub size: u64,
+    pub qtype: u64,
+    pub negative: bool,
+    pub inexact: bool,
+    pub name: str,
+}
+
+/// One answer; a table it did not carry is `.None`.
+pub struct Answer {
+    pub ok: bool = false,
+    pub now: u64 = 0,
+    pub info: Option<Info> = .None,
+    pub ups: Option<Vec<Up>> = .None,
+    pub heat: Option<Vec<u64>> = .None,
+    /// One per span.
+    pub spans: Vec<SpanData> = [],
+    /// The table `total`: since hemux started.
+    pub since: Option<Count> = .None,
+    pub events: Option<Vec<Event>> = .None,
+    pub log: Option<Vec<Row>> = .None,
+    pub lists: Option<Vec<ListRow>> = .None,
+    pub clients: Option<Vec<Client>> = .None,
+    pub ctop: Option<Vec<Name>> = .None,
+    pub cache: Option<Vec<Cached>> = .None,
+    pub total: u64 = 0,
+    pub from: u64 = 0,
+    pub max: u64 = 0,
+}
+
+/// `n` bytes at `at` as a number; the caller has checked that they are there.
+priv fn num(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v |= b[at + i].to_u64() << (i.to_u32() * 8) }
+    v
+}
+
+/// A zero padded text field; bytes that are no UTF-8 are shown as '?'.
+priv fn field(b: [u8], at: u64, width: u64) -> str {
+    let n: u64 = 0
+    while n < width && b[at + n] != 0 { n += 1 }
+    utf8_or_marks(b[at..at + n])
+}
+
+pub fn utf8_or_marks(b: [u8]) -> str {
+    try { return std.text.from_utf8_slice(b)? } catch { _ => {} }
+    let out = ""
+    for i in 0..b.len {
+        out.push_byte(if b[i] < 128 { b[i] } else { '?' })
+    }
+    out
+}
+
+pub fn decode(b: [u8]) -> Answer {
+    let a = Answer { spans: no_spans() }
+    if b.len < 12 || b[0] != 'H' || b[1] != 'X' || b[2] != 'D' || b[3] != '1' { return a }
+    a.now = num(b, 4, 8)
+    let at: u64 = 12
+    while at + 8 <= b.len {
+        let id = b[at]
+        let span = b[at + 1].to_u64()
+        let size = num(b, at + 2, 2)
+        let len = num(b, at + 4, 4)
+        at += 8
+        if size == 0 || len > b.len - at || len % size != 0 { return a }
+        read_table(mut a, id, b[at..at + len], size)
+        if span >= 1 && span <= ALL { read_span(mut a, id, span, b[at..at + len], size) }
+        at += len
+    }
+    a.ok = at == b.len
+    a
+}
+
+/// The tables of a time span, 15 to 20.
+priv fn read_span(mut a: Answer, id: u8, span: u64, t: [u8], size: u64) {
+    let n = t.len / size
+    let now = a.now
+    if id == 15 && size >= 32 && n == span_slots(span) {
+        let v: Vec<Count> = []
+        for i in 0..n {
+            let p = i * size
+            v.push(Count { q: num(t, p, 4), b: num(t, p + 4, 4), cached: num(t, p + 8, 4), own: num(t, p + 12, 4), failed: num(t, p + 16, 4), bytes_in: num(t, p + 20, 4), bytes_out: num(t, p + 24, 4) })
+        }
+        a.spans[span].count = move v
+        a.spans[span].count_at = now
+    }
+    if id == 16 && size == 96 && n == span_slots(span) {
+        a.spans[span].bands = words(t)
+        a.spans[span].bands_at = now
+    }
+    if id == 17 && size >= 16 {
+        let v: Vec<Rt> = []
+        for i in 0..n {
+            let p = i * size
+            let slot = num(t, p, 2)
+            if slot >= span_slots(span) { continue }
+            v.push(Rt { slot, upstream: t[p + 2].to_u64(), answered: num(t, p + 4, 4), p50_us: num(t, p + 8, 4), p99_us: num(t, p + 12, 4) })
+        }
+        a.spans[span].rt = move v
+        a.spans[span].rt_at = now
+    }
+    if id == 18 && size >= 32 {
+        let v: Vec<Sum> = []
+        for i in 0..n {
+            let p = i * size
+            v.push(Sum { answers: num(t, p, 4), nx: num(t, p + 4, 4), bad: num(t, p + 8, 4), failed: num(t, p + 12, 4), asked: num(t, p + 16, 4), p50_us: num(t, p + 20, 4), p99_us: num(t, p + 24, 4), cached_nx: num(t, p + 28, 4) })
+        }
+        a.spans[span].sum = move v
+        a.spans[span].sum_at = now
+    }
+    if id == 19 && size >= 76 {
+        let v: Vec<Name> = []
+        for i in 0..n {
+            let p = i * size
+            let len = std.num.min(t[p + 2].to_u64(), 56)
+            let upstream = num(t, p + 4, 4)
+            let cached = num(t, p + 8, 4)
+            let own = num(t, p + 12, 4)
+            let stops = num(t, p + 16, 4)
+            v.push(Name { blocked: t[p] != 0, flags: t[p + 1].to_u64(), count: upstream + cached + own + stops, upstream, cached, own, stops, name: utf8_or_marks(t[p + 20..p + 20 + len]) })
+        }
+        a.spans[span].names = move v
+        a.spans[span].names_at = now
+    }
+    if id == 20 && size >= 32 {
+        let v: Vec<Who> = []
+        for i in 0..n {
+            let p = i * size
+            let hi = num_be(t, p)
+            let lo = num_be(t, p + 8)
+            v.push(Who { addr: addr_text(hi, lo), hi, lo, upstream: num(t, p + 16, 4), cached: num(t, p + 20, 4), own: num(t, p + 24, 4), b: num(t, p + 28, 4) })
+        }
+        a.spans[span].who = move v
+        a.spans[span].who_at = now
+    }
+}
+
+/// `n` bytes in network order.
+priv fn num_be(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v = (v << 8u32) | b[at + i].to_u64() }
+    v
+}
+
+priv fn names(t: [u8], size: u64) -> Vec<Name> {
+    let v: Vec<Name> = []
+    for i in 0..t.len / size {
+        let p = i * size
+        let len = std.num.min(t[p + 2].to_u64(), 56)
+        v.push(Name { blocked: t[p] != 0, flags: t[p + 1].to_u64(), count: num(t, p + 4, 4), name: utf8_or_marks(t[p + 8..p + 8 + len]) })
+    }
+    v
+}
+
+priv fn read_table(mut a: Answer, id: u8, t: [u8], size: u64) {
+    let n = t.len / size
+    if id == 1 && size >= 264 && n == 1 {
+        a.info = .Some(Info {
+            started: num(t, 0, 8), rss: num(t, 8, 8), peak: num(t, 16, 8), log_seq: num(t, 24, 8),
+            cache_len: num(t, 32, 4), cache_max: num(t, 36, 4), paused_s: num(t, 40, 4), confirm_s: num(t, 44, 4),
+            log_size: num(t, 48, 4), rules: num(t, 52, 4), list_bytes: num(t, 56, 4), cache_bytes: num(t, 60, 4),
+            stats_bytes: num(t, 64, 4), log_bytes: num(t, 68, 4), cpu_permille: num(t, 72, 4), flags: num(t, 76, 4),
+            listen: field(t, 80, 48), refresh: field(t, 128, 136),
+        })
+    }
+    if id == 2 && size >= 248 {
+        let v: Vec<Up> = []
+        for i in 0..n {
+            let p = i * size
+            v.push(Up {
+                queries: num(t, p, 8), failures: num(t, p + 8, 8), latency_us: num(t, p + 16, 4), up: t[p + 20] != 0,
+                url: field(t, p + 24, 96), note: field(t, p + 120, 128),
+            })
+        }
+        a.ups = .Some(move v)
+    }
+    if id == 21 && size >= 64 && n == 1 {
+        a.since = .Some(Count { q: num(t, 0, 8), b: num(t, 8, 8), cached: num(t, 16, 8), own: num(t, 24, 8), failed: num(t, 32, 8), bytes_in: num(t, 40, 8), bytes_out: num(t, 48, 8) })
+    }
+    if id == 4 && size == 16 && n == HEAT_SLOTS { a.heat = .Some(words(t)) }
+    if id == 14 && size >= 64 { a.ctop = .Some(names(t, size)) }
+    if id == 13 && size >= 40 {
+        let v: Vec<Client> = []
+        for i in 0..n {
+            let p = i * size
+            let hi = num_be(t, p)
+            let lo = num_be(t, p + 8)
+            v.push(Client { addr: addr_text(hi, lo), hi, lo, q: num(t, p + 16, 4), b: num(t, p + 20, 4), last: num(t, p + 24, 8), dev: t[p + 32].to_u64() })
+        }
+        a.clients = .Some(move v)
+    }
+    if id == 8 && size >= 128 {
+        let v: Vec<Event> = []
+        for i in 0..n {
+            let p = i * size
+            let len = std.num.min(t[p + 9].to_u64(), 118)
+            v.push(Event { at: num(t, p, 8), kind: t[p + 8].to_u64(), text: utf8_or_marks(t[p + 10..p + 10 + len]) })
+        }
+        a.events = .Some(move v)
+    }
+    if id == 9 && size >= 136 {
+        let v: Vec<Row> = []
+        for i in 0..n {
+            let p = i * size
+            let r = p + 8
+            let len = std.num.min(t[r + 18].to_u64(), LOG_NAME)
+            v.push(Row {
+                seq: num(t, p, 8), at: num(t, r, 8), took_us: num(t, r + 8, 4), qtype: num(t, r + 12, 2),
+                result: t[r + 14].to_u64(), upstream: t[r + 15].to_u64(), rcode: t[r + 16].to_u64(), inexact: t[r + 17] != 0,
+                name: utf8_or_marks(t[r + 19..r + 19 + len]), hi: num_be(t, r + 112), lo: num_be(t, r + 120),
+            })
+        }
+        a.log = .Some(move v)
+    }
+    if id == 10 && size >= 216 {
+        let v: Vec<ListRow> = []
+        for i in 0..n {
+            let p = i * size
+            v.push(ListRow { rules: num(t, p, 4), ignored: num(t, p + 4, 4), at: num(t, p + 8, 8), source: field(t, p + 16, 200) })
+        }
+        a.lists = .Some(move v)
+    }
+    if id == 11 && size >= 128 {
+        let v: Vec<Cached> = []
+        for i in 0..n {
+            let p = i * size
+            v.push(Cached {
+                hits: num(t, p, 4), ttl: num(t, p + 4, 4), left: num(t, p + 8, 4).to_u32().to_i32().to_i64(), size: num(t, p + 12, 4),
+                qtype: num(t, p + 16, 2), negative: (t[p + 18] & 1) != 0, inexact: (t[p + 18] & 2) != 0, name: field(t, p + 20, 108),
+            })
+        }
+        a.cache = .Some(move v)
+    }
+    if id == 12 && size >= 16 && n == 1 {
+        a.total = num(t, 0, 4)
+        a.from = num(t, 4, 4)
+        a.max = num(t, 8, 4)
+    }
+}
+
+priv fn words(t: [u8]) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(t.len / 4)
+    for i in 0..t.len / 4 { v.push(num(t, i * 4, 4)) }
+    v
+}

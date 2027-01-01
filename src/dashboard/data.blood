@@ -1,0 +1,425 @@
+namespace hemux
+
+// The answers of `GET /data` and `GET /cache`, read by web/wire.blood. All numbers little-endian.
+// Header: "HXD1", now u64 (Unix ms). Then tables: id u8, span u8, record size u16, byte length u32,
+// records of that size. Texts are zero padded to their field. At most DATA_MAX bytes in all.
+//  1 info (264)  started, rss, peak, log_seq u64; cache_len, cache_max, paused_s, confirm_s, log_size,
+//                rules, list_bytes, cache_bytes, stats_bytes, log_bytes, cpu_permille,
+//                flags (1: a client that is not loopback was seen) u32;
+//                listen [48], refresh [136]
+//  2 ups (248)   queries, failures u64; latency_us u32, up u8, [3]; url [96], note [128]
+//  4 heat (16)   672 quarter hours, oldest first: queries, blocked, cached, own u32
+//  8 events (128) at u64, kind u8, len u8, text [118]
+//  9 log (136)   seq u64, then the ring record: at u64, took_us u32, qtype u16, result u8, upstream u8,
+//                rcode u8, flags u8, len u8, name [93], client [16] (IPv4 as ::ffff:a.b.c.d, zero: unknown)
+// 10 lists (216) rules, ignored u32, at u64 (0: never), source [200]
+// 11 cache (128) hits (recent: halved at each refresh), ttl, left_s (i32), size u32; qtype u16, flags u8 (1 negative, 2 inexact), 0; name [108]
+// 12 page (16)   total, from, max, 0 u32
+// 13 clients (40) address [16], queries, blocked u32, last u64, device u8 (255 none), [7]
+// 14 ctop (64)   kind u8 (1 blocked), flags u8, len u8, 0, count u32, name [56], for the client of `client=<ip>`
+//
+// Tables of a time span are asked for as `<name>.<span>` with span 15m, 1h, 1d or 1w (90 x 10 s,
+// 60 x 1 min, 96 x 15 min, 84 x 2 h) and carry its number 1 to 4 in the header; all others
+// have 0 there. Slots are aligned to Unix time (slot number = ms / step), oldest first, the last one
+// is still filling. One request may ask for a table with several spans.
+// 15 count (32)  per slot: queries, blocked, cached, own, failed, bytes_in, bytes_out, 0 u32.
+//                Upstream answers = queries - blocked - cached - own - failed
+// 16 bands (96)  per slot: 12 cache bands, 12 upstream bands u32; the upper limits are 50, 100, 250, 500 µs,
+//                1, 2.5, 5, 10, 50, 100, 500 ms, more
+// 17 rt (16)     per slot and upstream that answered in it: slot u16 (0 oldest), upstream u8, 0,
+//                answered, p50_us, p99_us u32
+// 18 sum (32)    per upstream, in the order of `ups`: answers (client queries it answered), nx (of those
+//                NXDOMAIN), bad (of those other errors), failed (its failed requests), asked (its answered
+//                requests, refreshes included), p50_us, p99_us, cached_nx (record 0 only, for the whole
+//                span: cache answers that were NXDOMAIN) u32
+// 19 names (76)  kind u8 (0 site, 1 blocked), flags u8, len u8, 0, upstream, cached, own, blocked u32,
+//                name [56]. At most 24 of each kind, most asked first. Failed queries count as upstream
+// 19 map (76)    the same, up to 100 of each kind
+// 20 who (32)    per client that is not loopback: address [16], upstream, cached, own, blocked u32
+// 21 total (64)  asked for as `total`, span 5, one record since the start or the last clear-stats:
+//                queries, blocked, cached, own, failed, bytes_in, bytes_out, cached NXDOMAIN u64
+// Span `all` (5), since the start or the last clear-stats, exists for sum, names, map and who only.
+// p50 and p99 are of the time one upstream request took, within 9 % between 64 µs and 8 s; 0 without an answer.
+// names, map and who cover their span only roughly: they are kept in buckets (5 x 3 min,
+// 4 x 15 min, 8 x 3 h, 7 x 1 d), the newest still filling.
+// `ups` counts 4 billion requests of an upstream at most.
+
+pub const DATA_MAX: u64 = 65_536
+pub const LOG_PAGE: u64 = 256
+pub const CACHE_PAGE: u64 = 256
+
+pub struct UpstreamStatus {
+    pub url: str,
+    pub up: bool,
+    /// Why it is down, or empty.
+    pub note: str,
+}
+
+pub struct ListStatus {
+    pub source: str,
+    pub rules: u64,
+    pub ignored: u64,
+    /// Unix ms of the last good download or read; 0 before the first.
+    pub at: u64,
+}
+
+/// What the server knows and `Stats` does not.
+pub struct Status {
+    pub now: u64,
+    pub listen: str,
+    /// In the order of the indexes given to `Stats`.
+    pub upstreams: Vec<UpstreamStatus> = [],
+    pub lists: Vec<ListStatus> = [],
+    pub rules: u64 = 0,
+    pub list_bytes: u64 = 0,
+    pub cache_len: u64 = 0,
+    pub cache_max: u64 = 0,
+    pub cache_bytes: u64 = 0,
+    /// Seconds of the pause of blocking, or 0.
+    pub paused_s: u64 = 0,
+    /// Seconds left to confirm a change, or 0.
+    pub confirm_s: u64 = 0,
+    /// What a list refresh is doing, or empty.
+    pub refresh: str = "",
+    /// The address of `client=<ip>`, as in `ClientStats`.
+    pub client: Option<(u64, u64)> = .None,
+    /// For each of `Stats.clients`: the index of its `[[device]]`, 255 for none.
+    pub client_devices: Vec<u8> = [],
+}
+
+/// Builds the answer to `GET /data?tables=<tables>[&log=<after>]` into `out`.
+/// The slots stand as `Stats.roll` left them: call it with `st.now` first.
+pub fn encode_data(s: Stats, st: Status, tables: str, log_after: Option<u64>, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_str("HXD1")
+    out.push_u64_le(st.now)
+    for name in tables.split(",") {
+        if name == "info" { encode_info(s, st, mut out) }
+        if name == "ups" { encode_upstreams(s, st, mut out) }
+        if name == "heat" { encode_slots(s.counts, s.seq, 2, STATS_QUARTERS, 4, 0, 4, 4, mut out) }
+        if name == "total" { encode_total(s, mut out) }
+        if name == "events" { encode_events(s, mut out) }
+        if name == "lists" { encode_lists(st, mut out) }
+        if name == "clients" { encode_clients(s, st, mut out) }
+        if name == "ctop" { encode_client_top(s, st, mut out) }
+        let parts = name.split(".")
+        if parts.len() != 2 { continue }
+        // The spans from 0, as `Stats` counts them.
+        let k: u64 = match parts[1] {
+            "15m" => 0,
+            "1h" => 1,
+            "1d" => 2,
+            "1w" => 3,
+            "all" => 4,
+            _ => 5,
+        }
+        if k == 5 { continue }
+        if parts[0] == "sum" { encode_sum(s, st, k, mut out) }
+        if parts[0] == "names" { encode_span_names(s, k, 24, mut out) }
+        if parts[0] == "map" { encode_span_names(s, k, STATS_TOP, mut out) }
+        if parts[0] == "who" { encode_who(s, k, mut out) }
+        if k == STATS_SPANS { continue }
+        if parts[0] == "count" { encode_slots(s.counts, s.seq, k, SPAN_SLOTS[k], 15, k + 1, 7, 8, mut out) }
+        if parts[0] == "bands" { encode_slots(s.bands, s.seq, k, SPAN_SLOTS[k], 16, k + 1, STATS_BANDS * 2, STATS_BANDS * 2, mut out) }
+        if parts[0] == "rt" { encode_rt(s, st, k, mut out) }
+    }
+    // Last, so that it takes what room is left.
+    if log_after is .Some(after) { encode_log(s, after, mut out) }
+}
+
+priv fn table_start(id: u8, span: u64, size: u64, mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte(id)
+    out.push_byte(span.to_u8())
+    out.push_u16_le(size.to_u16())
+    out.push_u32_le(0)
+    out.len()
+}
+
+priv fn table_end(start: u64, mut out: std.bytes.Bytes) {
+    let n = out.len() - start
+    for i in 0..4u64 { out.set(start - 4 + i, (n >> (i.to_u32() * 8)).to_u8()) }
+}
+
+priv fn room(out: std.bytes.Bytes, size: u64, count: u64) -> bool { out.len() + 8 + size * count <= DATA_MAX }
+
+priv fn push_text(text: [u8], width: u64, mut out: std.bytes.Bytes) {
+    let n = std.num.min(text.len, width)
+    // Not in the middle of a UTF-8 character.
+    while n > 0 && n < text.len && (text[n] & 0xC0) == 0x80 { n -= 1 }
+    out.push_bytes(text[..n])
+    for _ in n..width { out.push_byte(0) }
+}
+
+priv fn low32(v: u64) -> u32 { std.num.min(v, 0xFFFF_FFFF).to_u32() }
+
+priv fn encode_info(s: Stats, st: Status, mut out: std.bytes.Bytes) {
+    if !room(out, 264, 1) { return }
+    let at = table_start(1, 0, 264, mut out)
+    out.push_u64_le(s.started)
+    out.push_u64_le(std.perf.rss_bytes() ?? 0)
+    out.push_u64_le(std.perf.peak_rss_bytes() ?? 0)
+    out.push_u64_le(s.log_seq)
+    out.push_u32_le(low32(st.cache_len))
+    out.push_u32_le(low32(st.cache_max))
+    out.push_u32_le(low32(st.paused_s))
+    out.push_u32_le(low32(st.confirm_s))
+    out.push_u32_le(low32(s.log_size))
+    out.push_u32_le(low32(st.rules))
+    out.push_u32_le(low32(st.list_bytes))
+    out.push_u32_le(low32(st.cache_bytes))
+    out.push_u32_le(low32(s.fixed_bytes()))
+    out.push_u32_le(low32(s.log.len()))
+    out.push_u32_le(s.cpu_permille)
+    out.push_u32_le(if s.clients.is_empty() { 0 } else { 1 })
+    push_text(st.listen, 48, mut out)
+    push_text(st.refresh, 136, mut out)
+    table_end(at, mut out)
+}
+
+priv fn encode_upstreams(s: Stats, st: Status, mut out: std.bytes.Bytes) {
+    let n = std.num.min(st.upstreams.len(), STATS_UPSTREAMS)
+    if !room(out, 248, n) { return }
+    let at = table_start(2, 0, 248, mut out)
+    for i in 0..n {
+        let u = st.upstreams.view_of()[i..i + 1]
+        // Since the start: its failed requests, and with the answered ones all of them.
+        let acc: Vec<u32> = Vec.filled(STATS_UP, 0u32)
+        if i < s.hist.len() { s.hist[i].read(STATS_SPANS, s.seq, 0, mut acc) }
+        out.push_u64_le(hist_total(acc.view_of()[4..STATS_UP]) + acc[3].to_u64())
+        out.push_u64_le(acc[3].to_u64())
+        out.push_u32_le(low32(s.ups[i * 2]))
+        out.push_byte(if u[0].up { 1 } else { 0 })
+        for _ in 0..3 { out.push_byte(0) }
+        push_text(u[0].url, 96, mut out)
+        push_text(u[0].note, 128, mut out)
+    }
+    table_end(at, mut out)
+}
+
+/// `n` slots of span `k` (`span` in the header) as they stand, oldest first: the first `take` counters of each, then
+/// zeros up to `width`.
+priv fn encode_slots(r: Rings, seq: Vec<u64>, k: u64, n: u64, id: u8, span: u64, take: u64, width: u64, mut out: std.bytes.Bytes) {
+    if !room(out, width * 4, n) { return }
+    let at = table_start(id, span, width * 4, mut out)
+    let acc: Vec<u32> = Vec.filled(r.w, 0u32)
+    for i in 0..n {
+        for c in 0..r.w { acc[c] = 0 }
+        r.read(k, seq, n - 1 - i, mut acc)
+        for c in 0..width { out.push_u32_le(if c < take { acc[c] } else { 0 }) }
+    }
+    table_end(at, mut out)
+}
+
+priv fn encode_total(s: Stats, mut out: std.bytes.Bytes) {
+    if !room(out, 64, 1) { return }
+    let at = table_start(21, STATS_SPANS + 1, 64, mut out)
+    for i in 0..8u64 { out.push_u64_le(s.total[i] + s.counts.data[s.counts.open + i].to_u64()) }
+    table_end(at, mut out)
+}
+
+priv fn encode_rt(s: Stats, st: Status, k: u64, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    let at = table_start(17, k + 1, 16, mut out)
+    let acc: Vec<u32> = Vec.filled(STATS_UP, 0u32)
+    for i in 0..SPAN_SLOTS[k] {
+        for u in 0..std.num.min(s.hist.len(), st.upstreams.len()) {
+            for c in 0..STATS_UP { acc[c] = 0 }
+            s.hist[u].read(k, s.seq, SPAN_SLOTS[k] - 1 - i, mut acc)
+            let h = acc.view_of()[4..STATS_UP]
+            let answered = hist_total(h)
+            if answered == 0 { continue }
+            out.push_u16_le(i.to_u16())
+            out.push_byte(u.to_u8())
+            out.push_byte(0)
+            out.push_u32_le(low32(answered))
+            out.push_u32_le(hist_quantile(h, 50))
+            out.push_u32_le(hist_quantile(h, 99))
+        }
+    }
+    table_end(at, mut out)
+    // How many records there are is known only now.
+    if out.len() > DATA_MAX { out.truncate(start) }
+}
+
+priv fn encode_sum(s: Stats, st: Status, k: u64, mut out: std.bytes.Bytes) {
+    let n = std.num.min(st.upstreams.len(), STATS_UPSTREAMS)
+    if !room(out, 32, n) { return }
+    let at = table_start(18, k + 1, 32, mut out)
+    let all: Vec<u32> = Vec.filled(8, 0u32)
+    for back in 0..SPAN_SLOTS[k] { s.counts.read(k, s.seq, back, mut all) }
+    for u in 0..n {
+        let acc: Vec<u32> = Vec.filled(STATS_UP, 0u32)
+        if u < s.hist.len() {
+            for back in 0..SPAN_SLOTS[k] { s.hist[u].read(k, s.seq, back, mut acc) }
+        }
+        let h = acc.view_of()[4..STATS_UP]
+        for c in 0..4u64 { out.push_u32_le(acc[c]) }
+        out.push_u32_le(low32(hist_total(h)))
+        out.push_u32_le(hist_quantile(h, 50))
+        out.push_u32_le(hist_quantile(h, 99))
+        out.push_u32_le(if u == 0 { all[7] } else { 0 })
+    }
+    table_end(at, mut out)
+}
+
+/// The buckets of span `k` as one table of sites (kind 0), blocked names (1) or clients (2).
+priv fn merged(s: Stats, k: u64, size: u64, kind: u8) -> Top {
+    let all = Top.new(size)
+    // Nothing reads these use counts: the table is thrown away.
+    let uses: Vec<u16> = Vec.filled(STATS_NAMES, 0u16)
+    for b in s.span_buckets(k) {
+        all.absorb(if kind == 0 { s.names[b].sites } else if kind == 1 { s.names[b].blocked } else { s.names[b].who }, mut uses)
+    }
+    all
+}
+
+priv fn encode_span_names(s: Stats, k: u64, max: u64, mut out: std.bytes.Bytes) {
+    if !room(out, 76, max * 2) { return }
+    let at = table_start(19, k + 1, 76, mut out)
+    for kind in 0..2u8 {
+        let t = merged(s, k, STATS_TOP, kind)
+        let order = t.order()
+        for j in 0..std.num.min(max, order.len()) {
+            let i = order[j]
+            let (flags, name) = s.table.entry(t.ids[i].to_u64())
+            out.push_byte(kind)
+            out.push_byte(flags | t.flag(i))
+            out.push_byte(name.len.to_u8())
+            out.push_byte(0)
+            for c in 0..4u64 { out.push_u32_le(t.counts[i * 4 + c]) }
+            push_text(name, STATS_TOP_NAME, mut out)
+        }
+    }
+    table_end(at, mut out)
+}
+
+priv fn encode_who(s: Stats, k: u64, mut out: std.bytes.Bytes) {
+    if !room(out, 32, STATS_CLIENTS) { return }
+    let at = table_start(20, k + 1, 32, mut out)
+    let t = merged(s, k, STATS_CLIENTS, 2)
+    for i in t.order() {
+        let c = t.ids[i].to_u64()
+        out.push_u64_be(s.clients[c].hi)
+        out.push_u64_be(s.clients[c].lo)
+        for c in 0..4u64 { out.push_u32_le(t.counts[i * 4 + c]) }
+    }
+    table_end(at, mut out)
+}
+
+/// The names of one client in the record of `ctop`.
+priv fn encode_names(s: Stats, t: Top, kind: u8, mut out: std.bytes.Bytes) {
+    for i in 0..t.used {
+        let (flags, name) = s.table.entry(t.ids[i].to_u64())
+        out.push_byte(kind)
+        out.push_byte(flags | t.flag(i))
+        out.push_byte(name.len.to_u8())
+        out.push_byte(0)
+        out.push_u32_le(t.total(i))
+        push_text(name, STATS_TOP_NAME, mut out)
+    }
+}
+
+priv fn encode_events(s: Stats, mut out: std.bytes.Bytes) {
+    let n = std.num.min(s.event_count, STATS_EVENTS)
+    if !room(out, STATS_EVENT, n) { return }
+    let at = table_start(8, 0, STATS_EVENT, mut out)
+    for i in 0..n {
+        let from = ((s.event_count - n + i) % STATS_EVENTS) * STATS_EVENT
+        out.push_bytes(s.events.view_of()[from..from + STATS_EVENT])
+    }
+    table_end(at, mut out)
+}
+
+priv fn encode_lists(st: Status, mut out: std.bytes.Bytes) {
+    let n = std.num.min(st.lists.len(), 64)
+    if !room(out, 216, n) { return }
+    let at = table_start(10, 0, 216, mut out)
+    for i in 0..n {
+        let l = st.lists.view_of()[i..i + 1]
+        out.push_u32_le(low32(l[0].rules))
+        out.push_u32_le(low32(l[0].ignored))
+        out.push_u64_le(l[0].at)
+        push_text(l[0].source, 200, mut out)
+    }
+    table_end(at, mut out)
+}
+
+priv fn encode_clients(s: Stats, st: Status, mut out: std.bytes.Bytes) {
+    if !room(out, 40, s.clients.len()) { return }
+    let at = table_start(13, 0, 40, mut out)
+    for i in 0..s.clients.len() {
+        out.push_u64_be(s.clients[i].hi)
+        out.push_u64_be(s.clients[i].lo)
+        out.push_u32_le(s.clients[i].queries)
+        out.push_u32_le(s.clients[i].blocked)
+        out.push_u64_le(s.clients[i].last)
+        out.push_byte(if i < st.client_devices.len() { st.client_devices[i] } else { 255 })
+        for _ in 0..7 { out.push_byte(0) }
+    }
+    table_end(at, mut out)
+}
+
+priv fn encode_client_top(s: Stats, st: Status, mut out: std.bytes.Bytes) {
+    if !room(out, 64, STATS_CLIENT_TOP * 2) { return }
+    let at = table_start(14, 0, 64, mut out)
+    if st.client is .Some((hi, lo)) {
+        for i in 0..s.clients.len() {
+            if s.clients[i].hi == hi && s.clients[i].lo == lo {
+                encode_names(s, s.clients[i].sites, 0, mut out)
+                encode_names(s, s.clients[i].stops, 1, mut out)
+            }
+        }
+    }
+    table_end(at, mut out)
+}
+
+/// The oldest `LOG_PAGE` records after number `after`; the page asks again until it is at `log_seq`.
+priv fn encode_log(s: Stats, after: u64, mut out: std.bytes.Bytes) {
+    if !room(out, 136, 1) { return }
+    let at = table_start(9, 0, 136, mut out)
+    let oldest = s.log_seq - s.log_len
+    // A number from before a restart is answered from the start.
+    let from = if after > s.log_seq { oldest } else { std.num.max(after, oldest) }
+    let n = std.num.min(std.num.min(s.log_seq - from, LOG_PAGE), (DATA_MAX - out.len()) / 136)
+    for i in 0..n {
+        out.push_u64_le(from + 1 + i)
+        out.push_bytes(s.log_record(from + 1 + i))
+    }
+    table_end(at, mut out)
+}
+
+/// Starts the answer to `GET /cache?from=<from>`; add the entries with `cache_row`, then `cache_done`.
+pub fn cache_start(now: u64, total: u64, from: u64, max: u64, mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    out.push_str("HXD1")
+    out.push_u64_le(now)
+    let at = table_start(12, 0, 16, mut out)
+    out.push_u32_le(low32(total))
+    out.push_u32_le(low32(from))
+    out.push_u32_le(low32(max))
+    out.push_u32_le(0)
+    table_end(at, mut out)
+    table_start(11, 0, 128, mut out)
+}
+
+/// One cache entry: the lowercase wire name of its key and the cached answer `wire`.
+/// False when the page is full and the entry was not added.
+pub fn cache_row(start: u64, name: [u8], qtype: u16, ttl: u32, left_s: i64, hits: u64, wire: [u8], mut out: std.bytes.Bytes) -> bool {
+    if out.len() - start >= CACHE_PAGE * 128 { return false }
+    let text = [0u8; 255]
+    let (n, inexact) = name_text(name, mut text)
+    let cut = if n > 108 { n - 108 } else { 0 }
+    // NXDOMAIN, or no answer records.
+    let negative = wire.len >= 8 && ((wire[3] & 0x0F) == 3 || (wire[6] == 0 && wire[7] == 0))
+    out.push_u32_le(low32(hits))
+    out.push_u32_le(ttl)
+    out.push_u32_le(std.num.clamp(left_s, -2_000_000_000, 2_000_000_000).to_u32())
+    out.push_u32_le(low32(wire.len))
+    out.push_u16_le(qtype)
+    out.push_byte((if negative { 1 } else { 0 }) | (if inexact || cut > 0 { 2 } else { 0 }))
+    out.push_byte(0)
+    push_text(text[cut..n], 108, mut out)
+    true
+}
+
+pub fn cache_done(start: u64, mut out: std.bytes.Bytes) { table_end(start, mut out) }

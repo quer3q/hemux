@@ -1,0 +1,191 @@
+namespace hemux
+
+/// One record of a response, taken out of the packet: nothing in it is compressed.
+pub struct Rr {
+    /// 1 answer, 2 authority, 3 additional.
+    pub section: u8,
+    /// Lowercase.
+    pub name: Vec<u8>,
+    pub rtype: u16,
+    pub ttl: u32,
+    /// Names inside are written out in full, in the case they came in.
+    pub rdata: Vec<u8>,
+}
+
+/// Appends the name at `at` to `out` in full and returns the offset after it in the packet.
+pub fn name_at(p: [u8], at: u64, lower: bool, mut out: Vec<u8>) -> u64 fails { std.Malformed } {
+    let start = out.len()
+    let after: u64 = 0
+    let i = at
+    // A pointer must go to before the piece it ends, so a loop is not possible.
+    let limit = at
+    loop {
+        if i >= p.len() { fail std.Malformed { at: i } }
+        let n = p[i].to_u64()
+        if n >= 0xC0 {
+            if i + 2 > p.len() { fail std.Malformed { at: i } }
+            let to = ((n & 0x3F) << 8) | p[i + 1].to_u64()
+            if to >= limit { fail std.Malformed { at: i } }
+            if after == 0 { after = i + 2 }
+            limit = to
+            i = to
+            continue
+        }
+        if n > 63 || i + 1 + n > p.len() || out.len() - start + n + 1 > 255 { fail std.Malformed { at: i } }
+        out.push(n.to_u8())
+        for j in i + 1..i + 1 + n {
+            let c = p[j]
+            out.push(if lower && c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        }
+        i += 1 + n
+        if n == 0 { break }
+    }
+    if after == 0 { i } else { after }
+}
+
+/// Where the names in the data of a record are: the bytes before them and how many follow each
+/// other. These are the types that may be compressed (RFC 1035) or are lowercased when signed (RFC 4034 6.2).
+priv fn rdata_names(rtype: u16, rd: [u8]) -> (u64, u64) {
+    match rtype {
+        2 | 3 | 4 | 5 | 7 | 8 | 9 | 12 | 39 => (0, 1),
+        6 | 14 | 17 => (0, 2),
+        15 | 18 | 21 | 36 => (2, 1),
+        26 => (2, 2),
+        33 => (6, 1),
+        35 => {
+            // NAPTR: order, preference and three strings come first.
+            let at: u64 = 4
+            for _ in 0..3u64 {
+                if at >= rd.len() { return (0, 0) }
+                at += 1 + rd[at].to_u64()
+            }
+            (at, 1)
+        }
+        // shortcut: SIG, NXT and A6 are obsolete and stay as they are; add them if a signed zone still has one
+        _ => (0, 0),
+    }
+}
+
+priv fn expand_rdata(p: [u8], at: u64, rdlen: u64, rtype: u16, mut out: Vec<u8>) fails { std.Malformed } {
+    let end = at + rdlen
+    let (prefix, names) = rdata_names(rtype, p[at..end])
+    if names == 0 {
+        out.push_bytes(p[at..end])
+        return
+    }
+    if prefix > rdlen { fail std.Malformed { at } }
+    out.push_bytes(p[at..at + prefix])
+    let i = at + prefix
+    for _ in 0..names {
+        i = name_at(p, i, false, mut out)?
+        if i > end { fail std.Malformed { at: i } }
+    }
+    out.push_bytes(p[i..end])
+}
+
+/// Lowercases the names in record data that `parse_records` made, as signatures want it.
+pub fn lower_rdata(rtype: u16, mut rd: Vec<u8>) {
+    let (prefix, names) = rdata_names(rtype, rd)
+    let i = prefix
+    for _ in 0..names {
+        loop {
+            if i >= rd.len() { return }
+            let n = rd[i].to_u64()
+            let end = std.num.min(i + 1 + n, rd.len())
+            for j in i + 1..end {
+                if rd[j] >= 'A' && rd[j] <= 'Z' { rd[j] = rd[j] + 32 }
+            }
+            i = end
+            if n == 0 { break }
+        }
+    }
+}
+
+/// Every record of class IN in the response `p` except OPT.
+pub fn parse_records(p: [u8]) -> Vec<Rr> fails { std.Malformed } {
+    if p.len() < 12 || rd16(p, 4) != 1 { fail std.Malformed { at: 4 } }
+    let answers = rd16(p, 6).to_u64()
+    let authority_end = answers + rd16(p, 8).to_u64()
+    let records = authority_end + rd16(p, 10).to_u64()
+    let rrs: Vec<Rr> = []
+    let question: Vec<u8> = []
+    let at = name_at(p, 12, true, mut question)? + 4
+    for i in 0..records {
+        let name: Vec<u8> = []
+        at = name_at(p, at, true, mut name)?
+        if at + 10 > p.len() { fail std.Malformed { at } }
+        let rtype = rd16(p, at)
+        let class = rd16(p, at + 2)
+        let ttl = rd32(p, at + 4)
+        let rdlen = rd16(p, at + 8).to_u64()
+        at += 10
+        if at + rdlen > p.len() { fail std.Malformed { at } }
+        if rtype != TYPE_OPT && class == 1 {
+            let rdata: Vec<u8> = Vec.with_capacity(rdlen)
+            expand_rdata(p, at, rdlen, rtype, mut rdata)?
+            let section: u8 = if i < answers { 1 } else if i < authority_end { 2 } else { 3 }
+            rrs.push(Rr { section, name: move name, rtype, ttl, rdata: move rdata })
+        }
+        at += rdlen
+    }
+    rrs
+}
+
+/// A response with id 0 from the records `rrs`, with an OPT record at the end.
+/// `question` is name, type and class.
+pub fn build_response(flags: u16, question: [u8], rrs: [Rr], dnssec_ok: bool, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_u16_be(0)
+    out.push_u16_be(flags)
+    out.push_u16_be(1)
+    for s in 1..4u8 {
+        let count: u64 = if s == 3 { 1 } else { 0 }
+        for r in rrs { if r.section == s { count += 1 } }
+        out.push_u16_be(count.to_u16())
+    }
+    out.push_bytes(question)
+    let qname = question[0..question.len().saturating_sub(4)]
+    for s in 1..4u8 {
+        for r in rrs {
+            if r.section != s { continue }
+            if r.name.view_of().eq(qname) { out.push_u16_be(0xC00C) } else { out.push_bytes(r.name) }
+            out.push_u16_be(r.rtype)
+            out.push_u16_be(1)
+            out.push_u32_be(r.ttl)
+            out.push_u16_be(r.rdata.len().to_u16())
+            out.push_bytes(r.rdata)
+        }
+    }
+    out.push_byte(0)
+    out.push_u16_be(TYPE_OPT)
+    out.push_u16_be(UDP_MAX.to_u16())
+    out.push_u32_be(if dnssec_ok { 0x8000 } else { 0 })
+    out.push_u16_be(0)
+}
+
+/// The number of labels of a name in wire format, the root has none.
+pub fn name_labels(n: [u8]) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n.len() && n[i] != 0 {
+        count += 1
+        i += 1 + n[i].to_u64()
+    }
+    count
+}
+
+/// The last `labels` labels of `n`; `n` itself when it has no more.
+pub fn name_tail(n: [u8], labels: u64) -> [u8] {
+    let skip = name_labels(n).saturating_sub(labels)
+    let i: u64 = 0
+    for _ in 0..skip {
+        if i >= n.len() { break }
+        i += 1 + n[i].to_u64()
+    }
+    n[std.num.min(i, n.len())..]
+}
+
+/// Whether `n` is `zone` or a name below it. Both lowercase.
+pub fn name_under(n: [u8], zone: [u8]) -> bool {
+    name_tail(n, name_labels(zone)).eq(zone)
+}

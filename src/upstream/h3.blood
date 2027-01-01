@@ -1,0 +1,120 @@
+namespace hemux
+
+priv const H3_REQUEST_CANCELLED: u64 = 0x010c
+
+/// One DoH request: a stream and what has come back on it.
+priv struct H3Request {
+    stream: quic.StreamId,
+    ok: bool,
+    body: std.bytes.Bytes,
+}
+
+/// DoH over HTTP/3.
+pub linear struct H3 {
+    q: QuicPath,
+    authority: str,
+    path: str,
+    requests: Vec<H3Request>,
+}
+
+pub fn H3.open(u: Upstream, mut io: LinkIo, base: u64, now: u64) -> H3 needs { quic.Native, std.sys.Net, std.sys.Poll, std.sys.Random } fails { LinkError } {
+    H3 { q: QuicPath.open(u, false, mut io, base, now)?, authority: u.authority.clone(), path: u.path.clone(), requests: [] }
+}
+
+pub fn H3.close(move l: H3, mut io: LinkIo) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    let H3 { q, .. } = move l
+    q.close(mut io)
+}
+
+/// Starts a DoH POST of `wire`; the request id is its stream id.
+pub fn H3.ask(mut l: H3, wire: [u8], now: u64) -> Option<u64> needs { quic.Native } {
+    if l.q.down { return .None }
+    let req = http.h3.Request.post(l.authority, l.path, std.bytes.Bytes.from_vec(wire.to_vec()))
+    req.headers = [
+        http.h3.Header.new("content-type", DOH_TYPE),
+        http.h3.Header.new("accept", DOH_TYPE),
+        http.h3.Header.new("content-length", "${wire.len()}"),
+    ]
+    let stream = l.q.h3[0].send_request(req) catch { _ => return .None }
+    l.q.sent(now)
+    l.requests.push(H3Request { stream, ok: false, body: std.bytes.Bytes.new() })
+    .Some(stream.raw())
+}
+
+pub fn H3.cancel(mut l: H3, id: u64) needs { quic.Native } {
+    let .Some(i) = l.find(id) else { return }
+    l.q.h3[0].cancel_stream(l.requests[i].stream, H3_REQUEST_CANCELLED)
+    l.q.cancelled = true
+    let _ = try l.requests.swap_remove(i)
+}
+
+priv fn H3.find(l: H3, id: u64) -> Option<u64> {
+    for i in 0..l.requests.len() {
+        if l.requests[i].stream.raw() == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The stream of a request has ended: its answer if the response was a DNS message with status 200.
+priv fn H3.done(mut l: H3, id: u64) -> Option<LinkEvent> {
+    let .Some(i) = l.find(id) else { return .None }
+    let r = l.requests.swap_remove(i) catch { _ => return .None }
+    if r.ok { .Some(.Answer { id, body: move r.body }) } else { .Some(.Failed { id }) }
+}
+
+/// The connection is over for the server: its requests are dropped, and nothing more is reported.
+priv fn H3.closed(mut l: H3, why: str) -> Option<LinkEvent> {
+    l.q.down = true
+    l.requests.clear()
+    .Some(.Closed { why: why.clone() })
+}
+
+pub fn H3.next_event(mut l: H3) -> Option<LinkEvent> needs { quic.Native } {
+    if l.q.down { return .None }
+    while l.q.h3[0].next_event() is .Some(ev) {
+        let out: Option<LinkEvent> = .None
+        match move ev {
+            .Headers { stream_id, headers, fin } => {
+                if l.find(stream_id.raw()) is .Some(i) { l.requests[i].ok = doh_headers_ok(headers) }
+                if fin { out = l.done(stream_id.raw()) }
+            }
+            .Data { stream_id, data, fin } => {
+                if l.find(stream_id.raw()) is .Some(i) {
+                    if l.requests[i].body.len() + data.len() > 65_535 {
+                        l.requests[i].ok = false
+                    } else {
+                        l.requests[i].body.push_bytes(data)
+                    }
+                }
+                l.q.h3[0].recycle_buf(move data)
+                if fin { out = l.done(stream_id.raw()) }
+            }
+            .Finished { stream_id } => { out = l.done(stream_id.raw()) }
+            .StreamReset { stream_id, .. } => {
+                if l.find(stream_id.raw()) is .Some(i) { l.requests[i].ok = false }
+                out = l.done(stream_id.raw())
+            }
+            // shortcut: GOAWAY drops the requests still open on this connection (they go to the next upstream), let them finish first if upstreams send it often
+            .GoAway { .. } => { out = l.closed("GOAWAY") }
+            .Closed { is_application, code } => {
+                l.q.peer_closed()
+                out = l.closed("closed, app=$is_application code=$code")
+            }
+            _ => ()
+        }
+        if out is .Some(_) { return out }
+    }
+    let .Some(why) = l.q.take_dead() else { return .None }
+    l.closed(why)
+}
+
+/// Whether response headers are a 200 with a DNS message.
+priv fn doh_headers_ok(headers: Vec<http.h3.Header>) -> bool {
+    let status = false
+    let kind = false
+    for h in headers {
+        if h.name == ":status" { status = h.value == "200" }
+        if h.name == "content-type" { kind = h.value == DOH_TYPE }
+    }
+    status && kind
+}

@@ -1,0 +1,331 @@
+namespace hemux
+
+priv const MAX_PENDING: u64 = 256
+/// Questions asked at the same time; the others wait for a free place.
+const MAX_ASKED: u64 = 64
+priv const MAX_WAITERS: u64 = 32
+/// Clients that wait in all: each holds its whole question, about 1 KB for a long name.
+priv const MAX_WAITING: u64 = 1024
+/// Prefetches started in one turn, and only while fewer questions than `PREFETCH_OPEN` are open:
+/// they take at most a quarter of the places.
+priv const PREFETCH_BATCH: u64 = 8
+priv const PREFETCH_OPEN: u64 = 16
+/// When it looks again after it could not start all that were due.
+priv const PREFETCH_RETRY_NS: u64 = 100 * MS
+/// One upstream query in 20 also goes to a failed upstream, to see it come back.
+priv const RETEST_ONE_IN: u64 = 20
+
+struct Waiter {
+    q: Query,
+    peer: Peer,
+    at: u64,
+    size: u64,
+}
+
+/// One request on one link.
+priv struct Attempt {
+    link: u64,
+    id: u64,
+    at: u64,
+}
+
+/// One question that is being asked upstream, for every client that waits for it.
+struct Pending {
+    key: Vec<u8>,
+    waiters: Vec<Waiter>,
+    attempts: Vec<Attempt>,
+    /// Bit i: link i was asked.
+    tried: u64,
+    deadline: u64,
+    hedge_at: u64,
+    /// What the waiters get: empty, a REFUSED answer kept until a better one comes, or the answer.
+    answer: std.bytes.Bytes,
+    /// The link the answer came from.
+    by: u64,
+    /// The answer is in and waits for the answer to the question with the key `need`.
+    held: bool = false,
+    need: Vec<u8> = [],
+    /// The held answer is an AAAA answer without records that waits for the A answer.
+    dns64: bool = false,
+    /// Signature checks left, and questions already asked for it.
+    sigs: u64 = MAX_SIGNATURE_CHECKS,
+    asked: u64 = 0,
+    /// Seconds the checked signatures still hold; 0 when none were checked.
+    left: u32 = 0,
+    /// This question also goes to a failed upstream, see `RETEST_ONE_IN`.
+    retest: bool = false,
+}
+
+/// Forgets a held answer, so that the question is asked again from the start.
+fn Pending.restart(mut p: Pending) {
+    p.answer.clear()
+    p.held = false
+    p.need.clear()
+    p.dns64 = false
+    p.sigs = MAX_SIGNATURE_CHECKS
+    p.asked = 0
+    p.left = 0
+}
+
+/// Adds a waiter to the question `key`, asking upstream if nobody does yet. False when full.
+fn Server.enqueue(mut s: Server, move key: Vec<u8>, move waiter: Option<Waiter>, now: u64) -> bool needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let waiting: u64 = 0
+    let found: Option<u64> = .None
+    for i in 0..s.pending.len() {
+        waiting += s.pending[i].waiters.len()
+        if found is .None && s.pending[i].key == key { found = .Some(i) }
+    }
+    // Only a client takes a place: an inner question or a prefetch adds no waiter.
+    if waiter is .Some(_) && waiting >= MAX_WAITING { return false }
+    if found is .Some(i) {
+        if waiter is .Some(w) {
+            if s.pending[i].waiters.len() >= MAX_WAITERS { return false }
+            s.client_open(w.peer, true)
+            s.pending[i].waiters.push(move w)
+        }
+        return true
+    }
+    if s.pending.len() >= MAX_PENDING { return false }
+    let waiters: Vec<Waiter> = []
+    if waiter is .Some(w) {
+        s.client_open(w.peer, true)
+        waiters.push(move w)
+    }
+    s.asked += 1
+    // Decided here: questions that wait and start together would all see the same count.
+    let retest = s.asked % RETEST_ONE_IN == 0
+    s.pending.push(Pending { key: move key, waiters: move waiters, attempts: [], tried: 0, deadline: now + s.cfg.timeout_ms * MS, hedge_at: std.u64.MAX, answer: std.bytes.Bytes.new(), by: 0, retest })
+    // Without a free place it waits: `advance_idle` starts it.
+    if s.pending.len() <= MAX_ASKED || s.asking() < MAX_ASKED { s.advance(s.pending.len() - 1, now) }
+    true
+}
+
+/// How many questions have a request open.
+priv fn Server.asking(s: Server) -> u64 {
+    let n: u64 = 0
+    for p in s.pending { if !p.attempts.is_empty() { n += 1 } }
+    n
+}
+
+/// Sends the question of pending `pi` on link `li`.
+priv fn Server.ask(mut s: Server, pi: u64, li: u64, now: u64) -> bool needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    s.pending[pi].tried |= 1 << li
+    let wire = std.mem.take(mut s.out)
+    upstream_query(s.pending[pi].key, mut wire)
+    // With checking on, the signatures are always asked for: the DO bit of the OPT record.
+    if s.cfg.dnssec { wire.set(wire.len() - 4, 0x80) }
+    let sent = s.links[li].ask(wire, mut s.io, now)
+    s.out = move wire
+    match sent {
+        .Some(id) => {
+            s.pending[pi].attempts.push(Attempt { link: li, id, at: now })
+            true
+        }
+        .None => {
+            s.links[li].failed = true
+            // A link that is up but full now does not end the question: it may ask it again later.
+            if s.links[li].ready() {
+                s.pending[pi].tried &= ~(1 << li)
+                s.starved = true
+            }
+            false
+        }
+    }
+}
+
+/// Asks the next upstream: every one of `address` before any of `fallback`, and in each group
+/// the failed ones last. With every upstream tried and no request open, the question fails.
+fn Server.advance(mut s: Server, pi: u64, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let links = s.links.len_linear()
+    let border = if s.cfg.mode == .Recursive { links } else { std.num.min(s.cfg.primary.len(), links) }
+    s.pending[pi].hedge_at = std.u64.MAX
+    // Bit i: link i refused in this call and is not asked a second time.
+    let refused: u64 = 0
+    for pass in 0..4u64 {
+        let from = if pass < 2 { 0 } else { border }
+        let to = if pass < 2 { border } else { links }
+        for li in from..to {
+            let tried = ((s.pending[pi].tried | refused) >> li) & 1 == 1
+            if tried || s.links[li].failed != (pass % 2 == 1) || !s.links[li].ready() { continue }
+            if !s.ask(pi, li, now) {
+                refused |= 1 << li
+                continue
+            }
+            // `hedge_ms`: with no answer after this long the next upstream is asked too; 0: never.
+            // A live change of it does not touch a question that is already open.
+            if s.cfg.hedge_ms > 0 { s.pending[pi].hedge_at = now + s.cfg.hedge_ms * MS }
+            if s.pending[pi].retest {
+                // A failed one of this group or the one before: its answer clears the mark.
+                for lj in 0..to {
+                    let fresh = ((s.pending[pi].tried | refused) >> lj) & 1 == 0
+                    if fresh && s.links[lj].failed && s.links[lj].ready() && s.ask(pi, lj, now) { break }
+                }
+            }
+            return
+        }
+    }
+    // A hedge that a full link refused is tried again, not sooner than in 50 ms.
+    if refused != 0 && !s.pending[pi].attempts.is_empty() && s.cfg.hedge_ms > 0 { s.pending[pi].hedge_at = now + std.num.max(s.cfg.hedge_ms, 50) * MS }
+    if s.pending[pi].attempts.is_empty() {
+        // Nothing to ask: a link that waits to reconnect waits at most a second more.
+        for li in 0..links {
+            if s.links[li].retry_at > now + 1000 * MS { s.links[li].retry_at = now + 1000 * MS }
+        }
+    }
+    // A link that is down may come up before the deadline, so only a full round ends it.
+    if s.pending[pi].attempts.is_empty() && s.pending[pi].tried == (1 << links) - 1 {
+        let p = s.pending.remove(pi) catch { _ => return }
+        s.finish(move p, now)
+    }
+}
+
+/// Asks on for the questions that have no request open, the oldest first, while places are free:
+/// after a link came up or went down, or an answer freed a place.
+fn Server.advance_idle(mut s: Server, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    s.starved = false
+    let open = s.asking()
+    let pi: u64 = 0
+    while pi < s.pending.len() && open < MAX_ASKED {
+        let before = s.pending.len()
+        let made = s.asked
+        if s.pending[pi].attempts.is_empty() && !s.pending[pi].held {
+            s.advance(pi, now)
+            if s.pending.len() != before || s.asked != made {
+                // It ended, and that may have started or ended others anywhere: count and look again.
+                open = s.asking()
+                pi = 0
+                continue
+            } else if !s.pending[pi].attempts.is_empty() {
+                open += 1
+            }
+        }
+        pi += 1
+    }
+}
+
+/// Forgets the requests that were open on link `li`; each counts as a failure of that upstream.
+fn Server.drop_attempts(mut s: Server, li: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    for pi in 0..s.pending.len() {
+        let asked: Vec<u64> = []
+        for a in s.pending[pi].attempts { if a.link == li { asked.push(a.at) } }
+        for at in asked { s.count_upstream(li, false, at, now, 0) }
+        s.pending[pi].attempts.retain { a => a.link != li }
+    }
+}
+
+/// Link `li` has a new connection: questions that are still open may ask it again.
+fn Server.untry(mut s: Server, li: u64) {
+    for pi in 0..s.pending.len() { s.pending[pi].tried &= ~(1 << li) }
+}
+
+/// Ends a question: cancels its open requests and sends the waiters its answer, or SERVFAIL.
+/// Then the answers that waited for this one go on.
+fn Server.finish(mut s: Server, move p: Pending, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let out = std.mem.take(mut s.out)
+    for a in p.attempts { s.links[a.link].cancel(a.id, mut s.io) }
+    let name = p.key.view_of()[0..p.key.len() - 5]
+    for w in p.waiters {
+        if p.answer.is_empty() {
+            local_reply(w.q, RCODE_SERVFAIL, 0, b"", mut out)
+        } else if !w.q.name().eq(name) {
+            alias_reply(p.answer, w.q, name, 0, w.peer.max_bytes(w.q), mut out)
+        } else {
+            reply(p.answer, w.q, 0, w.peer.max_bytes(w.q), mut out)
+        }
+        let outcome: Outcome = if p.answer.is_empty() { .Failed } else { .Upstream }
+        s.send(w.peer, out)
+        s.count(w.q, w.peer, outcome, p.by, w.at, w.size, out)
+        s.client_open(w.peer, false)
+    }
+    s.out = move out
+    s.release_held(p.key, p.answer, now)
+}
+
+/// Request `id` on link `li` has ended with a DNS message or, when `ok` is false, without one:
+/// use the answer, or go on to the next upstream.
+fn Server.attempt_done(mut s: Server, li: u64, id: u64, ok: bool, move body: std.bytes.Bytes, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let asked_at = now
+    let pi = loop (pi: u64 = 0) {
+        if pi >= s.pending.len() { return }
+        if (s.pending[pi].attempts.find_index { a => a.link == li && a.id == id }) is .Some(ai) {
+            let a = s.pending[pi].attempts.swap_remove(ai) catch { _ => return }
+            asked_at = a.at
+            break pi
+        }
+        continue(pi + 1)
+    }
+    let usable = ok && answers_key(body, s.pending[pi].key) && (try scan(mut body, 0)) is .Ok(_)
+    s.count_upstream(li, usable, asked_at, now, body.len())
+    if usable {
+        let rcode = body.byte(3) & 0x0F
+        if rcode != 5 {
+            if rcode == 0 || rcode == 3 {
+                s.links[li].failed = false
+            }
+            let p = s.pending.remove(pi) catch { _ => return }
+            p.answer = move body
+            p.by = li
+            s.settle(move p, now)
+            return
+        }
+        if s.pending[pi].answer.is_empty() {
+            s.pending[pi].answer = move body
+            s.pending[pi].by = li
+        }
+    } else {
+        s.links[li].failed = true
+    }
+    if s.pending[pi].attempts.is_empty() { s.advance(pi, now) }
+}
+
+/// Ends the questions that are past their deadline and hedges the ones that wait too long.
+fn Server.pending_timers(mut s: Server, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let waiting = s.pending.len() > MAX_ASKED || s.starved
+    let ended = false
+    let pi: u64 = 0
+    while pi < s.pending.len() {
+        if now >= s.pending[pi].deadline {
+            let p = s.pending.remove(pi) catch { _ => return }
+            ended = true
+            // Only a REFUSED answer can be here; the client gets it rather than SERVFAIL.
+            // A held answer was not checked to the end and is not sent.
+            if p.held { p.answer.clear() }
+            // Each request still open has failed: its upstream did not answer in time.
+            for a in p.attempts { s.count_upstream(a.link, false, a.at, now, 0) }
+            s.finish(move p, now)
+            continue
+        }
+        let before = s.pending.len()
+        if now >= s.pending[pi].hedge_at { s.advance(pi, now) }
+        if s.pending.len() == before { pi += 1 }
+    }
+    // A question that ran out of time left its place to one that waits.
+    if waiting && ended { s.advance_idle(now) }
+}
+
+/// Asks again for the popular names whose answers are about to end (`[cache] prefetch`), a few per turn.
+/// It is no client question: nothing is counted or logged.
+fn Server.prefetch(mut s: Server, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    // Client questions come first: with many open, it waits.
+    let room = PREFETCH_OPEN.saturating_sub(s.pending.len())
+    let room = std.num.min(room, PREFETCH_BATCH)
+    let due: Vec<Vec<u8>> = []
+    s.cache.each { c => due.append_move(c.take_due(now, room - due.len(), now + PREFETCH_RETRY_NS)) }
+    for key in due {
+        // The rules decide again: a name that is blocked by now is not asked.
+        let n = key.len() - 5
+        if (s.list.read { l => prefetch_allowed(s.cfg, key.view_of()[0..n], rd16(key, n), l) }) {
+            let _ = s.enqueue(key.clone(), .None, now)
+        } else {
+            s.cache.parts[s.cache.part(key)].with_mutex { c => if c.map.index_of_slice_opt(key) is .Some(i) { c.forget_hits(i) } }
+        }
+    }
+}
+
+/// The next deadline or hedge time, `std.u64.MAX` without questions.
+fn Server.pending_timer(s: Server) -> u64 {
+    let next = std.u64.MAX
+    for p in s.pending { next = std.num.min(next, std.num.min(p.deadline, p.hedge_at)) }
+    next
+}

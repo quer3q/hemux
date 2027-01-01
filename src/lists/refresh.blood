@@ -1,0 +1,418 @@
+namespace hemux
+
+priv const SECOND: u64 = 1000 * MS
+priv const FIRST_WAIT: u64 = 60 * SECOND
+priv const MAX_WAIT: u64 = 3600 * SECOND
+priv const COPY: u64 = 131_072
+
+priv struct ListEntry {
+    source: str,
+    rules: u64,
+    ignored: u64,
+    /// Unix ms of the last good download or read.
+    at: u64,
+    /// Size, time and inode of a local file, `.None` when it cannot be read.
+    stamp: Option<(u64, i64, u64)>,
+    /// How much of a changed local file is copied, `.None` when nothing is left to copy.
+    copied: Option<u64>,
+}
+
+priv fn ListEntry.local(e: ListEntry) -> bool { e.source.starts_with("/") }
+
+/// Keeps the blocklists up to date: downloads, local files that change, the index, the swap into memory.
+pub linear struct Lists {
+    /// Lines for the log; the server takes them after every call.
+    pub notes: Vec<str>,
+    /// In the order of the config.
+    entries: Vec<ListEntry>,
+    on: bool,
+    hours: u64,
+    /// Links that wait for their download, and those that failed.
+    queue: Vec<str>,
+    failed: Vec<str>,
+    /// At most one of each.
+    downloads: Vec<Download>,
+    builds: Vec<IndexBuild>,
+    /// The sources of the running build, in the order of its results.
+    building: Vec<str>,
+    /// The index has to be built again, now or once the queue is empty.
+    dirty: bool,
+    changed: bool,
+    round_from: u64,
+    check_at: u64,
+    /// 0 when nothing waits for a retry.
+    retry_at: u64,
+    wait: u64,
+    /// The short wait for a lookup while none has worked: the upstream may not be up yet.
+    quick: u64,
+    looked_up: bool,
+    build_at: u64,
+    build_wait: u64,
+}
+
+/// Size, time and inode of a list file that can be read now.
+priv fn probe(path: str) -> Option<(u64, i64, u64)> needs { std.sys.Fs } {
+    let got: Option<(u64, i64, u64)> = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(fd)
+        let s = std.sys.Fs.stat_fd(fd)?
+        if s.kind is std.sys.FileKind.File && s.len <= MAX_LIST_FILE { .Some((s.len, s.modified.ns, s.inode)) } else { .None }
+    } catch { _ => .None }
+    got
+}
+
+/// Removes the saved copies of lists that are no longer in the config.
+priv fn sweep(cfg: Config) needs { std.sys.Fs } {
+    let keep: Vec<str> = []
+    for i in 0..cfg.blocklists.len() { keep.push(list_path(cfg, i)) }
+    for e in (std.sys.Fs.list(cfg.data_dir) catch { _ => [] }) {
+        let path = "${cfg.data_dir}/${e.name}"
+        let copy: str = if path.ends_with(".tmp") { path[..path.len() - 4].clone() } else { path.clone() }
+        // Only the names hemux gives: blocklist-<number>.txt
+        let number = if e.name.starts_with("blocklist-") && copy.ends_with(".txt") { copy[cfg.data_dir.len() + 11..copy.len() - 4] } else { "" }
+        let n: Option<u64> = try std.text.parse_u64(number)
+        if n is .Some(_) && !keep.contains(copy) { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+/// Loads what is on disk into `list`. Nothing is downloaded yet.
+pub fn Lists.open(cfg: Config, mut list: ListCell, now: u64) -> Lists needs { std.sys.Fs } {
+    let l = Lists {
+        notes: [], entries: [], on: false, hours: cfg.refresh_hours, queue: [], failed: [],
+        downloads: Vec.new_linear(), builds: Vec.new_linear(), building: [], dirty: false, changed: false,
+        round_from: now, check_at: now + 60 * SECOND, retry_at: 0, wait: FIRST_WAIT, quick: SECOND, looked_up: false,
+        build_at: 0, build_wait: FIRST_WAIT,
+    }
+    l.configure(cfg, now)
+    sweep(cfg)
+    if l.on && !l.entries.is_empty() {
+        if load_index(index_path(cfg.data_dir)) is .Some(found) {
+            list.edit { l => std.mem.swap(mut l, mut found) }
+            l.dirty = false
+        }
+    }
+    l
+}
+
+/// Takes over changed blocklists and `blocking.enabled`.
+priv fn Lists.configure(mut l: Lists, cfg: Config, now: u64) needs { std.sys.Fs } {
+    let entries: Vec<ListEntry> = []
+    for i in 0..cfg.blocklists.len() {
+        let source: str = cfg.blocklists[i].clone()
+        let e = ListEntry { source: source.clone(), rules: 0, ignored: 0, at: 0, stamp: .None, copied: .None }
+        let known = false
+        for old in l.entries {
+            if old.source == source {
+                e.rules = old.rules
+                e.ignored = old.ignored
+                e.at = old.at
+                known = true
+            }
+        }
+        if e.local() {
+            e.stamp = probe(source)
+            e.copied = if e.stamp is .Some(_) { .Some(0) } else { .None }
+            if e.stamp is .None && cfg.blocking { l.notes.push("list $source: cannot read it, it must be a file of at most 64 MB") }
+        } else {
+            let saved = probe(list_path(cfg, i))
+            if e.at == 0 && saved is .Some((_, ns, _)) { e.at = (std.num.max(ns, 0) / 1_000_000).to_u64() }
+            if cfg.blocking && (!known || !l.on) { l.queue.push(source.clone()) }
+        }
+        entries.push(move e)
+    }
+    l.entries = move entries
+    l.on = cfg.blocking
+    let listed = cfg.blocklists.clone()
+    l.queue.retain { s => listed.contains(s) }
+    l.failed.retain { s => listed.contains(s) }
+    l.dirty = true
+    l.changed = true
+    l.build_at = now
+}
+
+fn Lists.same(l: Lists, cfg: Config) -> bool {
+    if l.on != cfg.blocking || l.entries.len() != cfg.blocklists.len() { return false }
+    for i in 0..l.entries.len() {
+        if l.entries[i].source != cfg.blocklists[i] { return false }
+    }
+    true
+}
+
+priv fn Lists.drop_download(mut l: Lists, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if l.downloads.len_linear() == 0 { return }
+    let .Ok(d) = try l.downloads.swap_remove(0) else { return }
+    d.close(mut io)
+}
+
+priv fn Lists.drop_build(mut l: Lists) needs { std.sys.Fs } {
+    if l.builds.len_linear() == 0 { return }
+    let .Ok(b) = try l.builds.swap_remove(0) else { return }
+    b.close()
+}
+
+/// Whether the next `step` may change the list: then no other thread may read it.
+// With new settings (`same` is false) it may, too.
+pub fn Lists.edits(l: Lists) -> bool { l.builds.len_linear() > 0 || (l.dirty && (!l.on || l.entries.is_empty())) }
+
+/// Does one small piece of the work that is due. Returns when to call it again: `now` or earlier for
+/// at once, `std.u64.MAX` for only after an event.
+pub fn Lists.step(mut l: Lists, cfg: Config, mut list: ListCell, mut io: LinkIo, now: u64) -> u64 needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    l.hours = cfg.refresh_hours
+    if !l.same(cfg) {
+        l.configure(cfg, now)
+        if l.downloads.len_linear() > 0 && !cfg.blocklists.contains(l.downloads[0].source) { l.drop_download(mut io) }
+    }
+    if !l.on || l.entries.is_empty() {
+        l.drop_download(mut io)
+        l.drop_build()
+        l.queue.clear()
+        l.failed.clear()
+        l.retry_at = 0
+        if l.dirty {
+            list.edit { b => b = Blocklist.empty() }
+            if l.entries.is_empty() { let _ = try std.sys.Fs.remove(index_path(cfg.data_dir)) }
+            l.dirty = false
+        }
+        return std.u64.MAX
+    }
+
+    if now >= l.round_from + l.hours * 3600 * SECOND {
+        // Not right after a config change, which may be undone.
+        sweep(cfg)
+        l.refresh_now(now)
+    }
+    if l.retry_at != 0 && now >= l.retry_at {
+        for s in std.mem.take(mut l.failed) {
+            if !l.queue.contains(s) { l.queue.push(s.clone()) }
+        }
+        l.retry_at = 0
+    }
+    if now >= l.check_at { l.check_files(now) }
+
+    if l.builds.len_linear() > 0 {
+        l.build_step(mut list, now)
+        return now
+    }
+    if l.downloads.len_linear() > 0 {
+        l.download_step(mut io, now)
+        if l.downloads.len_linear() == 0 || l.downloads[0].urgent { return now }
+        return std.num.min(l.downloads[0].deadline, l.check_at)
+    }
+    if l.changed && l.queue.is_empty() {
+        l.dirty = true
+        l.changed = false
+    }
+    if l.dirty && now >= l.build_at {
+        if l.copy_step(cfg) { return now }
+        l.start_build(cfg, list)
+        return now
+    }
+    if !l.queue.is_empty() {
+        l.start_download(cfg, mut io, now)
+        return now
+    }
+    let next = std.num.min(l.round_from + l.hours * 3600 * SECOND, l.check_at)
+    if l.retry_at != 0 { next = std.num.min(next, l.retry_at) }
+    if l.dirty { next = std.num.min(next, l.build_at) }
+    next
+}
+
+priv fn Lists.check_files(mut l: Lists, now: u64) needs { std.sys.Fs } {
+    l.check_at = now + 60 * SECOND
+    for i in 0..l.entries.len() {
+        if !l.entries[i].local() { continue }
+        let source: str = l.entries[i].source.clone()
+        let stamp = probe(source)
+        if stamp == l.entries[i].stamp { continue }
+        l.entries[i].stamp = stamp
+        if stamp is .None {
+            l.notes.push("list $source: cannot read it, the loaded rules stay")
+        } else {
+            l.entries[i].copied = .Some(0)
+            l.dirty = true
+            l.build_at = now
+        }
+    }
+}
+
+/// Copies the next piece of a changed local file. The index is built from the copy, which serves on
+/// while the file cannot be read. False when there is nothing to copy.
+priv fn Lists.copy_step(mut l: Lists, cfg: Config) -> bool needs { std.sys.Fs } {
+    let .Some(i) = l.entries.find_index { e => e.copied is .Some(_) } else { return false }
+    let at = l.entries[i].copied ?? 0
+    l.entries[i].copied = .None
+    let source: str = l.entries[i].source.clone()
+    // It changed again: the next check starts over, until then the last copy stays.
+    let path = list_path(cfg, i)
+    if probe(source) != l.entries[i].stamp {
+        let _ = try std.sys.Fs.remove("$path.tmp")
+        return true
+    }
+    let done = try {
+        if at == 0 {
+            std.sys.Fs.make_dir_all(cfg.data_dir)?
+            std.sys.Fs.write("$path.tmp", [])?
+        }
+        let from = std.sys.Fs.open(source, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(from)
+        let to = std.sys.Fs.open("$path.tmp", .Append)?
+        defer std.sys.Fs.close_quiet(to)
+        let buf = std.bytes.Bytes.with_capacity(COPY)
+        let n = std.sys.Fs.read_at(from, at, COPY, mut buf)?
+        std.sys.Fs.write_all(to, buf)?
+        if n > 0 { l.entries[i].copied = .Some(at + n) } else { std.sys.Fs.rename("$path.tmp", path)? }
+        true
+    } catch { _ => false }
+    if !done {
+        // The next check sees a change and tries again. Until then a full disk gets its space back.
+        let _ = try std.sys.Fs.remove("$path.tmp")
+        l.entries[i].copied = .None
+        l.entries[i].stamp = .None
+        l.notes.push("list $source: cannot copy it to ${cfg.data_dir}")
+    }
+    true
+}
+
+priv fn Lists.start_build(mut l: Lists, cfg: Config, list: ListCell) needs { std.sys.Fs } {
+    l.dirty = false
+    let files: Vec<str> = []
+    l.building.clear()
+    let _ = try std.sys.Fs.make_dir_all(cfg.data_dir)
+    for i in 0..cfg.blocklists.len() {
+        let path = list_path(cfg, i)
+        if !((try std.sys.Fs.exists(path)) is .Ok(true)) { continue }
+        l.building.push(l.entries[i].source.clone())
+        files.push(path)
+    }
+    // No file yet, as in a new data folder: the loaded rules stay until a download has brought one.
+    if files.is_empty() && ((list.read { b => b.rules() }) == 0 || !l.queue.is_empty() || !l.failed.is_empty()) { return }
+    l.builds.push_linear(IndexBuild.start(move files, cfg.data_dir))
+}
+
+priv fn Lists.build_step(mut l: Lists, mut list: ListCell, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    match l.builds[0].step(mut list) {
+        .Working => return,
+        .Failed { why } => {
+            l.notes.push("$why; trying again in ${l.build_wait / SECOND} s")
+            l.dirty = true
+            l.build_at = now + l.build_wait
+            l.build_wait = std.num.min(l.build_wait * 2, MAX_WAIT)
+        }
+        .Done => {
+            l.build_wait = FIRST_WAIT
+            let wall = wall_ms()
+            for i in 0..l.building.len() {
+                let r = l.builds[0].results[i]
+                let source: str = l.building[i].clone()
+                for k in 0..l.entries.len() {
+                    if l.entries[k].source != source { continue }
+                    l.entries[k].rules = r.rules
+                    l.entries[k].ignored = r.ignored
+                    if l.entries[k].local() && l.entries[k].stamp is .Some(_) { l.entries[k].at = wall }
+                }
+                l.notes.push("list $source: ${r.rules} rules, ${r.ignored} ignored")
+                if r.rules == 0 {
+                    l.notes.push("list $source has no usable rule, check that it is a DNS blocklist")
+                } else if r.mostly_ignored() {
+                    l.notes.push("list $source: more than half is ignored, check that it is a DNS blocklist")
+                }
+            }
+            if l.builds[0].dropped() > 0 {
+                l.notes.push("${l.builds[0].dropped()} patterns and exceptions are over the limit and ignored")
+            }
+            l.notes.push("lists loaded: ${list.read { b => b.rules() }} rules")
+        }
+    }
+    l.drop_build()
+}
+
+priv fn Lists.start_download(mut l: Lists, cfg: Config, mut io: LinkIo, now: u64) needs { Tls, std.sys.Fs } {
+    let .Ok(source) = try l.queue.remove(0) else { return }
+    if io.tls is .None { io.tls = Tls.ctx() }
+    let _ = try std.sys.Fs.make_dir_all(cfg.data_dir)
+    for i in 0..cfg.blocklists.len() {
+        if cfg.blocklists[i] == source { l.downloads.push_linear(Download.start(source, list_path(cfg, i), now)) }
+    }
+}
+
+priv fn Lists.download_step(mut l: Lists, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let source: str = l.downloads[0].source.clone()
+    match l.downloads[0].step(mut io, now) {
+        .Running => return,
+        .Done => {
+            l.looked_up = true
+            l.changed = true
+            for i in 0..l.entries.len() {
+                if l.entries[i].source == source { l.entries[i].at = wall_ms() }
+            }
+            l.notes.push("list $source downloaded")
+        }
+        .Failed { why, lookup } => {
+            if !lookup { l.looked_up = true }
+            let short = lookup && !l.looked_up
+            if l.retry_at == 0 {
+                l.retry_at = now + (if short { l.quick } else { l.wait })
+                if short { l.quick = std.num.min(l.quick * 2, FIRST_WAIT) } else { l.wait = std.num.min(l.wait * 2, MAX_WAIT) }
+            }
+            l.failed.push(source.clone())
+            l.notes.push("cannot download $source: $why; trying again in ${l.retry_at.saturating_sub(now) / SECOND} s")
+            if date_refusal(why) { l.notes.push(clock_line(source, why, std.sys.Clock.wall())) }
+        }
+    }
+    l.drop_download(mut io)
+    if l.queue.is_empty() && l.failed.is_empty() { l.wait = FIRST_WAIT }
+}
+
+/// The download's socket has an event. It is registered under `TOKEN_LISTS`.
+pub fn Lists.receive(mut l: Lists, ev: std.sys.PollEvent, mut _io: LinkIo, _now: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    if l.downloads.len_linear() > 0 { l.downloads[0].receive(ev) }
+}
+
+/// A DNS query the server must answer for the download, once; the answer comes through `resolved`.
+pub fn Lists.query(mut l: Lists) -> Option<std.bytes.Bytes> {
+    if l.downloads.len_linear() == 0 { return .None }
+    l.downloads[0].query()
+}
+
+pub fn Lists.resolved(mut l: Lists, wire: [u8]) {
+    if l.downloads.len_linear() > 0 { l.downloads[0].resolved(wire) }
+}
+
+/// Downloads every list again as soon as possible.
+pub fn Lists.refresh_now(mut l: Lists, now: u64) {
+    l.round_from = now
+    l.check_at = now
+    l.changed = true
+    l.failed.clear()
+    l.retry_at = 0
+    l.wait = FIRST_WAIT
+    for i in 0..l.entries.len() {
+        if !l.entries[i].local() && !l.queue.contains(l.entries[i].source) { l.queue.push(l.entries[i].source.clone()) }
+    }
+}
+
+/// For the dashboard: every list, and what a refresh is doing (empty for nothing).
+pub fn Lists.status(l: Lists) -> (Vec<ListStatus>, str) {
+    let all: Vec<ListStatus> = []
+    for e in l.entries { all.push(ListStatus { source: e.source.clone(), rules: e.rules, ignored: e.ignored, at: e.at }) }
+    let doing: str = if l.builds.len_linear() > 0 {
+        match l.builds[0].swapping() {
+            .Some(part) => "replacing the list, part $part of 256",
+            .None => "building the list index",
+        }
+    } else if l.downloads.len_linear() > 0 {
+        "downloading ${l.downloads[0].source}"
+    } else if l.on && !l.entries.is_empty() && (l.changed || !l.queue.is_empty() || (l.dirty && l.build_wait == FIRST_WAIT)) {
+        // Between two steps of an update. A longer wait is that for another try after a failed build.
+        "updating the lists"
+    } else {
+        ""
+    }
+    (move all, move doing)
+}
+
+pub fn Lists.close(move l: Lists, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let Lists { downloads, builds, .. } = move l
+    downloads.drain_with { move d => d.close(mut io) }
+    builds.drain_with { move b => b.close() }
+}

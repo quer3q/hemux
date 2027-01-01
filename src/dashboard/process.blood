@@ -1,0 +1,20 @@
+namespace hemux
+
+/// Memory is read by the encoder; CPU use needs two looks, so call this before a `/data` answer.
+pub fn Stats.sample(mut s: Stats, now: u64) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/stat") catch { _ => return }
+    // The fields after the command name, which may hold spaces; utime and stime are the 12th and 13th.
+    let parts = text.split(") ")
+    if parts.len() < 2 { return }
+    let fields = parts[parts.len() - 1].split(" ")
+    if fields.len() < 13 { return }
+    let ticks = std.num.parse_u64(fields[11]) catch { _ => return }
+    let stime = std.num.parse_u64(fields[12]) catch { _ => return }
+    ticks += stime
+    if s.cpu_at > 0 && now > s.cpu_at && ticks >= s.cpu_ticks {
+        // A tick is 10 ms on Linux.
+        s.cpu_permille = std.num.min((ticks - s.cpu_ticks) * 10_000 / (now - s.cpu_at), 4_000_000).to_u32()
+    }
+    s.cpu_ticks = ticks
+    s.cpu_at = now
+}

@@ -1,0 +1,228 @@
+namespace hemux
+
+/// Bytes a rule takes in a part.
+pub const RULE: u64 = 5
+
+/// Blocked domains by the 64-bit hash of their lowercase wire-format names, in 256 parts by its
+/// first byte, so that a refresh can swap them one at a time. A part holds the next 40 bits of each
+/// hash, big-endian and sorted.
+// 48 bits decide a match: with 1,000,000 rules a name that is not listed is blocked with a chance of about 4 in a billion.
+pub struct Blocklist {
+    pub parts: Vec<Vec<u8>>,
+    /// Sorted; names no blocklist rule applies to.
+    pub exceptions: Vec<u64>,
+    /// As `Rules.patterns`.
+    pub patterns: std.bytes.Bytes,
+    pub pattern_count: u64,
+}
+
+pub fn Blocklist.empty() -> Blocklist {
+    let parts: Vec<Vec<u8>> = Vec.with_capacity(256)
+    for _ in 0..256u64 { parts.push([]) }
+    Blocklist { parts, exceptions: [], patterns: std.bytes.Bytes.new(), pattern_count: 0 }
+}
+
+priv fn push_rule(mut part: Vec<u8>, h: u64) {
+    for k in 0..RULE { part.push(((h >> (48 - 8 * k)) & 255).to_u8()) }
+}
+
+/// The part for sorted hashes of one first byte, given as little-endian u64.
+fn pack_part(hashes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(hashes.len / 8 * RULE)
+    for i in 0..hashes.len / 8 { push_rule(mut out, std.bytes.load_u64_le(hashes, i * 8)) }
+    out
+}
+
+priv fn part_has(part: [u8], h: u64) -> bool {
+    let want = (h >> 16) & 0xff_ffff_ffff
+    let lo: u64 = 0
+    let hi = part.len / RULE
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = mid * RULE
+        let v = (std.bytes.load_u32_be(part, at).to_u64() << 8) | part[at + 4].to_u64()
+        if v == want { return true }
+        if v < want { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+pub fn Blocklist.from_rules(move r: Rules) -> Blocklist {
+    let Rules { hashes, exceptions, patterns, pattern_count, .. } = move r
+    // Not sort_u64: its radix sort takes a scratch buffer as large as the list, which stays resident once freed.
+    hashes.sort_unstable()
+    hashes.dedup()
+    exceptions.sort_unstable()
+    exceptions.dedup()
+    let b = Blocklist.empty()
+    for h in hashes { push_rule(mut b.parts[h >> 56], h) }
+    b.exceptions = move exceptions
+    b.patterns = move patterns
+    b.pattern_count = pattern_count
+    b
+}
+
+/// How many rules are loaded.
+pub fn Blocklist.rules(b: Blocklist) -> u64 {
+    let n = b.exceptions.len() + b.pattern_count
+    for part in b.parts { n += part.len() / RULE }
+    n
+}
+
+/// Whether `name` (lowercase wire format, ending in the root label) is blocked: it or a parent
+/// is listed, or a pattern matches, and no exception covers it. Does not allocate.
+pub fn Blocklist.blocks(b: Blocklist, name: [u8]) -> bool {
+    let hashes = [0u64; 128]
+    let n = suffix_hashes(name, mut hashes)
+    b.blocks_hashed(name, hashes[..n])
+}
+
+/// The hash of `name` and of each parent, the name first, into `out`. Returns how many.
+pub fn suffix_hashes(name: [u8], mut out: [u64]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < name.len && name[at] != 0 && n < out.len {
+        out[n] = name_hash(name[at..])
+        n += 1
+        at += 1 + name[at].to_u64()
+    }
+    n
+}
+
+/// `blocks` with the `suffix_hashes` of `name` already made, for several lists in a row.
+pub fn Blocklist.blocks_hashed(b: Blocklist, name: [u8], hashes: [u64]) -> bool {
+    let listed = false
+    for h in hashes {
+        if part_has(b.parts[h >> 56].view_of(), h) {
+            listed = true
+            break
+        }
+    }
+    if !listed && b.pattern_count > 0 {
+        let text = [0u8; 256]
+        let n = dotted(name, mut text)
+        listed = patterns_match(b.patterns.view_of(), text[..n])
+    }
+    if !listed { return false }
+    if b.exceptions.is_empty() { return true }
+    for h in hashes {
+        if (try b.exceptions.binary_search(h)).is_ok() { return false }
+    }
+    true
+}
+
+/// Writes the wire name as `a.b.c` into `out` (256 bytes) and returns the length.
+priv fn dotted(name: [u8], mut out: [u8]) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < name.len && name[at] != 0 {
+        let next = at + 1 + name[at].to_u64()
+        if next > name.len || n + next - at > out.len { break }
+        if n > 0 {
+            out[n] = '.'
+            n += 1
+        }
+        for i in at + 1..next {
+            out[n] = name[i]
+            n += 1
+        }
+        at = next
+    }
+    n
+}
+
+// shortcut: fixed key and hashes only, a collision (see `Blocklist`) blocks a wrong name.
+fn name_hash(wire: [u8]) -> u64 { std.crypto.siphash13(0x6865_6d75_7800_0001, 0x626c_6f63_6b00_0002, wire) }
+
+/// Writes `domain` as a lowercase wire name into `out` (256 bytes) and returns its length,
+/// or 0 when it is not a valid name.
+// shortcut: ASCII only, add punycode if a non-ASCII name is ever needed.
+fn domain_wire(domain: [u8], mut out: [u8]) -> u64 {
+    let n = domain.len
+    if n > 0 && domain[n - 1] == '.' { n -= 1 }
+    if n == 0 || n > 253 { return 0 }
+    let label: u64 = 0
+    for i in 0..n {
+        let c = domain[i]
+        if c == '.' {
+            let len = i - label
+            if len == 0 || len > 63 { return 0 }
+            out[label] = len.to_u8()
+            label = i + 1
+        } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+            out[i + 1] = c
+        } else if c >= 'A' && c <= 'Z' {
+            out[i + 1] = c + 32
+        } else {
+            return 0
+        }
+    }
+    let len = n - label
+    if len == 0 || len > 63 { return 0 }
+    out[label] = len.to_u8()
+    out[n + 1] = 0
+    n + 2
+}
+
+/// Parses every complete line of `buf`, and the last one too at the end of input, until
+/// `into` holds `full` hashes. Returns how many bytes were consumed.
+fn take_lines(buf: [u8], end: bool, full: u64, mut into: Rules) -> u64 {
+    let start: u64 = 0
+    for i in 0..buf.len {
+        if buf[i] == '\n' {
+            parse_rule(buf[start..i], mut into)
+            start = i + 1
+            if into.hashes.len() >= full { return start }
+        }
+    }
+    if end && start < buf.len {
+        parse_rule(buf[start..], mut into)
+        start = buf.len
+    }
+    start
+}
+
+/// The file holding the last good copy of list `i`, named by its URL or path so a changed list never loads the old one.
+pub fn list_path(cfg: Config, i: u64) -> str { "${cfg.data_dir}/blocklist-${name_hash(std.bytes.of_str(cfg.blocklists[i]))}.txt" }
+
+
+/// The one blocklist of all DNS threads. They read it without a lock, through `now`; it is changed
+/// only while the main thread alone has it, which then ends the other DNS threads first
+/// (`Server.step_lists`). So a lookup never meets a change and costs no thread anything.
+pub linear struct ListCell {
+    /// One item.
+    pub now: Vec<Shared<Blocklist>>,
+}
+
+pub fn ListCell.of(move list: Blocklist) -> ListCell {
+    let now: Vec<Shared<Blocklist>> = Vec.new_linear()
+    now.push_linear(Shared.new(move list))
+    ListCell { now: move now }
+}
+
+pub fn ListCell.close(move c: ListCell) {
+    let ListCell { now } = move c
+    now.drain_with { move l => l.release() }
+}
+
+/// Runs `f` on the list.
+pub fn ListCell.read<R>(c: ListCell, f: (Blocklist) -> R from { f }) -> R { c.now[0].with(f) }
+
+/// Changes the list in place.
+pub fn ListCell.edit(mut c: ListCell, f: (mut Blocklist) -> () from { f }) {
+    let .Ok(shared) = try c.now.pop_linear() else { return }
+    match shared.try_unwrap() {
+        .Ok(list) => {
+            f(mut list)
+            c.now.push_linear(Shared.new(move list))
+        }
+        .Err(shared) => {
+            // Another thread still reads it, which `Server.step_lists` rules out. A second list for
+            // a moment is better than a stop.
+            let list = shared.with { l => l.clone() }
+            shared.release()
+            f(mut list)
+            c.now.push_linear(Shared.new(move list))
+        }
+    }
+}

@@ -1,0 +1,46 @@
+namespace hemux
+
+priv fn feed_shown(mut s: Stats, now: u64) -> std.bytes.Bytes {
+    s.roll(now)
+    let st = Status { now, listen: "" }
+    for _ in 0..2u64 { st.upstreams.push(UpstreamStatus { url: "", up: true, note: "" }) }
+    let out = std.bytes.Bytes.new()
+    encode_data(s, st, "ups,total,count.15m,rt.1h,names.15m,events", .Some(0), mut out)
+    out
+}
+
+test "records through the feed count as direct calls do" {
+    let t: u64 = 1_800_000_000_000
+    let direct = Stats.new(t, 50)
+    let fed = Stats.new(t, 50)
+    let batch = std.bytes.Bytes.new()
+    let outcomes: [Outcome; 5] = [.Cache, .Upstream, .Blocked, .Own, .Failed]
+    for i in 0..300u64 {
+        // 35 s of queries: several 10 s slots, as a batch that waited would hold.
+        let now = t + i * 117
+        let name: Vec<u8> = [4, 's', 'i', 't', 'e', 1, 'a' + (i % 7).to_u8(), 4, 't', 'e', 's', 't', 0]
+        let o = outcomes[i % 5]
+        direct.query_from(now, name, if i % 3 == 0 { 28 } else { 1 }, o, i % 2, (i % 4).to_u8(), i * 1000, 40, 60 + i, 0xFFFF, i % 3)
+        feed_query(mut batch, now, name, if i % 3 == 0 { 28 } else { 1 }, o, i % 2, (i % 4).to_u8(), i * 1000, 40, 60 + i, 0xFFFF, i % 3)
+        if i % 5 == 1 {
+            direct.upstream_at(now, i % 2, i % 10 != 1, i * 2000, 100)
+            feed_upstream(mut batch, now, i % 2, i % 10 != 1, i * 2000, 100)
+        }
+        if i == 150 {
+            direct.event(now, .Drop, "upstream h3://8.8.8.8 down: no reply")
+            feed_event(mut batch, now, .Drop, "upstream h3://8.8.8.8 down: no reply")
+        }
+    }
+    // In pieces, as batches come.
+    let half = batch.len() / 2
+    feed_apply(mut fed, batch.view_of()[0..half])
+    // A cut record ends the batch and is not half counted: the rest starts inside one.
+    assert fed.log_seq > 100 && fed.log_seq < 200
+    let whole = Stats.new(t, 50)
+    feed_apply(mut whole, batch.view_of())
+    assert whole.log_seq == 300
+    let a = feed_shown(mut direct, t + 40_000)
+    let b = feed_shown(mut whole, t + 40_000)
+    assert a.len() > 2000
+    assert a.view_of().eq(b.view_of())
+}

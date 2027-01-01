@@ -1,0 +1,348 @@
+namespace hemux
+
+const MS: u64 = 1_000_000
+/// Datagrams read per wake, so a flood cannot starve the timers and the other sockets.
+pub const MAX_BATCH: u64 = 64
+
+const TOKEN_UDP: u64 = 1
+const TOKEN_TCP: u64 = 2
+/// The socket of a list download.
+pub const TOKEN_LISTS: u64 = 3
+/// A link has the tokens from `TOKEN_LINK + slot * LINK_SLOTS`. 64 slots, so that the links of new settings
+/// can be open beside the old ones; they end below `TOKEN_CLIENT`. 4 is `TOKEN_WAKE`.
+const TOKEN_LINK: u64 = 16
+const TOKEN_CLIENT: u64 = 8192
+
+/// The loop and everything it owns: listeners, clients, links and the questions that wait for them.
+pub linear struct Server {
+    cfg: Config,
+    pub list: ListCell,
+    lists: Lists,
+    cache: Caches,
+    /// The zones whose keys are checked, for the DNSSEC check of new answers.
+    trust: Validator,
+    io: LinkIo,
+    udp: std.os.Fd,
+    tcp: std.os.Fd,
+    links: Vec<Link>,
+    clients: Vec<TcpClient>,
+    pending: Vec<Pending>,
+    next_client: u64,
+    asked: u64,
+    out: std.bytes.Bytes,
+    pkt: std.bytes.Bytes,
+    /// The config file.
+    path: str,
+    /// One item while the dashboard is on: the way to its thread.
+    ui: Vec<UiLink>,
+    /// For each link: its token slot, why it last went down, and the state of its outage (see `REPORTED`).
+    slots: Vec<u64>,
+    drops: Vec<str>,
+    outage: Vec<u64>,
+    /// `HEMUX_VERBOSE=1`: the system log gets every event, for the tests.
+    verbose: bool,
+    /// `[blocking] enabled`, while a pause holds `cfg.blocking` off until `paused_until`.
+    blocking: bool,
+    paused_until: u64,
+    /// New settings whose upstreams are being tested: one item or none.
+    change: Vec<Change>,
+    /// The list work got something to go on with while the loop was past it.
+    lists_woke: bool,
+    /// A link that is up refused a question, which waits: `advance_idle` asks it again.
+    starved: bool = false,
+    /// The extra DNS threads: one item once the load has asked for them. `handed` is what they left to do.
+    crew: Vec<Crew>,
+    /// Their sockets, in the order of `Crew.hands`; one without a thread is read here.
+    socks: Vec<std.os.Fd>,
+    /// A bit for each DNS thread that waits (bit 0: this one), and the socket + 1 that has more than its thread takes.
+    sleeping: Shared<Atomic<u64>>,
+    overflow: Shared<Atomic<u64>>,
+    handed: Vec<Handoff> = [],
+    /// Threads at most, see `thread_limit`.
+    limit: u64,
+    /// `[server] rate_limit`: when its bucket is full again, what it dropped since the last note, and when that was.
+    bucket: Shared<Atomic<u64>>,
+    dropped: Shared<Atomic<u64>>,
+    drops_noted: u64 = 0,
+    /// For the thread count: how long this thread did not wait and how many queries it read since
+    /// `scaled_at`, and the same of the extra threads. `woke` is when the last wait ended.
+    busy: u64 = 0,
+    seen: u64 = 0,
+    woke: u64 = 0,
+    scaled_at: u64 = 0,
+    crew_busy: Shared<Atomic<u64>>,
+    crew_seen: Shared<Atomic<u64>>,
+    /// Since when fewer threads would do, and the most that time asked for; 0: all are needed.
+    calm_from: u64 = 0,
+    calm_keep: u64 = 0,
+}
+
+fn log(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hemux: $line")
+}
+
+fn token(raw: u64) -> std.sys.Token { std.sys.Token { raw } }
+
+/// Opens the listeners and every upstream. A `LinkError` names the upstream.
+pub fn Server.open(move cfg: Config, path: str) -> Server needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Threads, std.sys.Stdio, std.os.Libc, Assets } fails { std.sys.IoError, quic.Error, LinkError } {
+    let s = Server.listen(move cfg, path)?
+    if s.cfg.dashboard.enabled && s.cfg.dashboard.bind is .Some(addr) {
+        let fd = api_listen(addr) catch {
+            std.sys.IoError { kind, .. } => {
+                s.close()
+                fail LinkError { why: "cannot start the dashboard on ${addr.text()}: ${kind.message()}" }
+            }
+        }
+        let ui = ui_start(move fd, s.cfg, s.path, s.verbose, mut s.io.poller)
+        std.mem.replace(mut s.ui, move ui).drain_with { move l => l.close() }
+        if s.ui.len_linear() == 0 {
+            s.close()
+            fail LinkError { why: "cannot start the thread of the dashboard" }
+        }
+    }
+    if (try s.open_links(std.sys.Clock.now())) is .Err(e) {
+        s.close()
+        fail e
+    }
+    s
+}
+
+/// The DNS sockets of `addr`, not watched yet.
+fn dns_listen(addr: std.sys.SocketAddr) -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let udp = std.sys.bind_udp(addr)?
+    errdefer std.sys.Net.close_quiet(move udp)
+    std.sys.Net.set_nonblocking(udp, true)?
+    let tcp = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move tcp)
+    std.sys.Net.set_nonblocking(tcp, true)?
+    (move udp, move tcp)
+}
+
+/// The upstreams in failover order: `address`, then `fallback`; in recursive mode the resolver itself.
+fn upstreams_of(cfg: Config) -> Vec<Upstream> {
+    let all: Vec<Upstream> = []
+    if cfg.mode == .Recursive {
+        all.push(Upstream { url: "recursive", protocol: .Recursive, addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0), 53), host: "", authority: "", path: "" })
+        return all
+    }
+    for u in cfg.primary { all.push(u.clone()) }
+    for u in cfg.fallback { all.push(u.clone()) }
+    all
+}
+
+priv fn Server.listen(move cfg: Config, path: str) -> Server needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Env, std.os.Libc } fails { std.sys.IoError, quic.Error } {
+    let (udp, tcp) = dns_listen(cfg.bind)?
+    errdefer std.sys.Net.close_quiet(move udp)
+    errdefer std.sys.Net.close_quiet(move tcp)
+    let poller = std.sys.Poll.open()?
+    let readable = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut poller, udp.borrow(), token(TOKEN_UDP), readable)?
+    std.sys.Poll.register_fd(mut poller, tcp.borrow(), token(TOKEN_TCP), readable)?
+    let cache = Caches.new(cfg.cache_max, cfg.min_ttl)?
+    errdefer cache.release()
+    cache.each { c =>
+        c.set_prefetch(cfg.prefetch)
+        c.set_serve_stale(cfg.serve_stale)
+    }
+    // The TLS context is set up only for an upstream that uses it: that alone is about 400 KB.
+    let over_tcp = cfg.primary.any { u => u.protocol == .Https } || cfg.fallback.any { u => u.protocol == .Https }
+    let tls: Option<TlsContext> = if over_tcp { Tls.ctx() } else { .None }
+    let list = ListCell.of(Blocklist.empty())
+    let lists = Lists.open(cfg, mut list, std.sys.Clock.now())
+    let blocking = cfg.blocking
+    Server {
+        path: path.clone(),
+        ui: Vec.new_linear(),
+        slots: [],
+        drops: [],
+        outage: [],
+        verbose: (std.sys.Env.var("HEMUX_VERBOSE") ?? "") == "1",
+        blocking,
+        paused_until: 0,
+        change: Vec.new_linear(),
+        lists_woke: false,
+        cfg: move cfg,
+        list: move list,
+        lists: move lists,
+        cache: move cache,
+        trust: Validator.new(),
+        io: LinkIo { poller: move poller, buf: std.bytes.Bytes.with_capacity(2048), quic: Vec.new_linear(), quic_links: 0, tls, clock_reason: "" },
+        udp: move udp,
+        tcp: move tcp,
+        links: Vec.new_linear(),
+        clients: Vec.new_linear(),
+        pending: [],
+        next_client: 0,
+        asked: 0,
+        out: std.bytes.Bytes.new(),
+        pkt: std.bytes.Bytes.with_capacity(2048),
+        crew: Vec.new_linear(),
+        socks: Vec.new_linear(),
+        sleeping: Shared.new_atomic(0u64),
+        overflow: Shared.new_atomic(0u64),
+        limit: thread_limit(),
+        bucket: Shared.new_atomic(0u64),
+        dropped: Shared.new_atomic(0u64),
+        crew_busy: Shared.new_atomic(0u64),
+        crew_seen: Shared.new_atomic(0u64),
+    }
+}
+
+priv fn Server.open_links(mut s: Server, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { LinkError } {
+    let all = upstreams_of(s.cfg)
+    for i in 0..all.len() {
+        let link = Link.open(all[i], mut s.io, TOKEN_LINK + i * LINK_SLOTS, now, i == 0) catch {
+            LinkError { why } => fail LinkError { why: if s.cfg.mode == .Recursive { why } else { "upstream ${all[i].url}: $why" } },
+        }
+        s.links.push_linear(move link)
+        s.slots.push(i)
+        s.drops.push("")
+        s.outage.push(0)
+    }
+}
+
+pub fn Server.close(move s: Server) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    s.dismiss(0)
+    s.close_socks()
+    let Server { io, udp, tcp, links, clients, lists, ui, change, list, cache, crew, socks, sleeping, overflow, bucket, dropped, crew_busy, crew_seen, .. } = move s
+    crew.drain_with { move c => c.close() }
+    socks.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    sleeping.release_atomic()
+    overflow.release_atomic()
+    list.close()
+    cache.release()
+    bucket.release_atomic()
+    dropped.release_atomic()
+    crew_busy.release_atomic()
+    crew_seen.release_atomic()
+    lists.close(mut io)
+    ui.drain_with { move l => l.close() }
+    change.drain_with { move c => c.close(mut io) }
+    links.drain_with { move l => l.close(mut io) }
+    let LinkIo { poller, quic, .. } = move io
+    quic.drain_with { move c => c.close() }
+    clients.drain_with { move c => c.close() }
+    std.sys.Net.close_quiet(move udp)
+    std.sys.Net.close_quiet(move tcp)
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Moves the list refresh on by one small step. Returns when it wants the next one.
+priv fn Server.step_lists(mut s: Server, now: u64) -> u64 needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    // A pause must not look like blocking turned off, or the lists would be unloaded and downloaded again.
+    let paused = std.mem.replace(mut s.cfg.blocking, s.blocking)
+    // The list changes only while this thread alone has it: see `ListCell`.
+    if s.lists.edits() || !s.lists.same(s.cfg) { s.dismiss(0) }
+    let next = s.lists.step(s.cfg, mut s.list, mut s.io, now)
+    s.cfg.blocking = paused
+    if s.lists.query() is .Some(query) { s.handle(query, .Lists, now) }
+    for line in std.mem.take(mut s.lists.notes) {
+        // shortcut: the good news is known by its words, anything else counts as an error; give `Lists.notes` a kind when a new line is added there
+        if line.starts_with("lists loaded") || line.ends_with(" downloaded") || (line.starts_with("list ") && line.ends_with(" ignored")) { s.note(.List, line) } else { s.fault(.List, line) }
+    }
+    next
+}
+
+/// When the next prefetch is due, `std.u64.MAX` for never.
+priv fn Server.prefetch_due(s: Server) -> u64 {
+    // Off: no lock is taken for it.
+    if s.cfg.prefetch == 0 { return std.u64.MAX }
+    let due = std.u64.MAX
+    s.cache.each { c => due = std.num.min(due, c.due) }
+    due
+}
+
+/// Runs everything that is due at `now`.
+priv fn Server.timers(mut s: Server, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs } {
+    for li in 0..s.links.len_linear() {
+        if s.links[li].retry_at != 0 {
+            if now >= s.links[li].retry_at { s.reopen(li, now) }
+        } else if s.links[li].next_expiry() <= now {
+            s.links[li].dirty = true
+        }
+    }
+    s.pending_timers(now)
+    if now >= s.prefetch_due() { s.prefetch(now) }
+    s.reap_clients(now)
+    s.drop_timers(now)
+    if s.paused_until != 0 && now >= s.paused_until { s.resume() }
+}
+
+/// The time of the next timer, `std.u64.MAX` when there is none.
+priv fn Server.next_timer(s: Server, now: u64) -> u64 needs { quic.Native } {
+    let next = std.num.min(std.num.min(s.pending_timer(), s.client_timer()), s.prefetch_due())
+    next = std.num.min(next, std.num.min(s.ui_timer(now), s.drop_timer()))
+    if s.paused_until != 0 { next = std.num.min(next, s.paused_until) }
+    next = std.num.min(next, s.change_timer())
+    if s.dns_threads() > 1 { next = std.num.min(next, s.scaled_at + SCALE_WINDOW_NS) }
+    if (s.dropped.with { a => a.load(.Relaxed) }) > 0 { next = std.num.min(next, s.drops_noted + DROP_NOTE_NS) }
+    for li in 0..s.links.len_linear() {
+        next = std.num.min(next, if s.links[li].retry_at != 0 { s.links[li].retry_at } else { s.links[li].next_expiry() })
+    }
+    next
+}
+
+/// Serves until the poller fails.
+pub fn Server.run(mut s: Server) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, std.sys.Threads } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
+    s.woke = std.sys.Clock.now()
+    s.scaled_at = s.woke
+    loop {
+        let now = std.sys.Clock.now()
+        if now - s.scaled_at >= SCALE_WINDOW_NS { s.rescale(now) }
+        s.note_drops(now)
+        s.timers(now)
+        // The dashboard's poller failed: its thread said so and ended.
+        if !s.ui_turn() { break }
+        s.crew_turn(now)
+        let more = s.help(now)
+        let lists_next = s.step_lists(now)
+        s.pump_links(now)
+        // New settings came into use or were refused: there is work before the next wait.
+        if s.change_step(now) { continue }
+        // The answer of its host lookup came after the list work had its turn.
+        if std.mem.replace(mut s.lists_woke, false) { continue }
+        let next = std.num.min(s.next_timer(now), lists_next)
+        let timeout: Option<u64> = if more { .Some(0) } else if next == std.u64.MAX { .None } else { .Some(if next > now { next - now } else { 0 }) }
+        // With one thread the work before this line is not counted: no clock is read for it.
+        let idle = if s.dns_threads() == 1 { now } else { std.sys.Clock.now() }
+        s.busy += idle.saturating_sub(s.woke)
+        if !more { s.sleeping.with { a => a.fetch_or(1, .SeqCst) } }
+        let _ = std.sys.Poll.wait(mut s.io.poller, mut events, timeout) catch {
+            std.sys.IoError { kind, .. } => {
+                log("the poller failed: ${kind.message()}; hemux stops")
+                break
+            }
+        }
+        if !more { s.sleeping.with { a => a.fetch_and(std.u64.MAX ^ 1, .SeqCst) } }
+        let now = std.sys.Clock.now()
+        s.woke = now
+        for i in 0..events.len() {
+            let ev = events[i]
+            let raw = ev.token.raw
+            if raw == TOKEN_UDP {
+                let fd = s.udp.borrow().raw_fd()
+                if s.udp_read(fd, now) { s.spill(fd) }
+            } else if raw >= TOKEN_SPARE && raw < TOKEN_SPARE + s.socks.len_linear() {
+                let fd = s.socks[raw - TOKEN_SPARE].borrow().raw_fd()
+                if s.udp_read(fd, now) { s.spill(fd) }
+            } else if raw == TOKEN_TCP {
+                s.accept(now)
+            } else if raw == TOKEN_LISTS {
+                s.lists.receive(ev, mut s.io, now)
+            } else if raw >= TOKEN_CLIENT {
+                s.client_event(ev, now)
+            } else if raw >= TOKEN_LINK {
+                let slot = (raw - TOKEN_LINK) / LINK_SLOTS
+                if (s.slots.find_index { x => x == slot }) is .Some(li) {
+                    // Also for a link that is down: its sockets must be read to become quiet.
+                    s.links[li].receive((raw - TOKEN_LINK) % LINK_SLOTS, ev, mut s.io, now)
+                } else {
+                    s.change_event(slot, (raw - TOKEN_LINK) % LINK_SLOTS, ev, now)
+                }
+            } else if raw == TOKEN_WAKE {
+                s.ui_messages(now)
+            }
+        }
+    }
+}

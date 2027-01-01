@@ -1,0 +1,285 @@
+namespace hemux
+
+priv const ODOH_TYPE: str = "application/oblivious-dns-message"
+/// The socket of the connection to the target; the relay has the slots below it.
+priv const KEYS_SLOT: u64 = 2
+priv const KEYS_LIFE_NS: u64 = 86_400_000_000_000
+priv const KEYS_RETRY_NS: u64 = 60_000_000_000
+
+/// The first key config hemux can use in the target's list: version 1 with X25519, HKDF-SHA256
+/// and AES-128-GCM, the suite every target must have. It is the 8 bytes that say so and the key.
+pub fn odoh_config(list: [u8]) -> Option<Vec<u8>> {
+    let at: u64 = 2
+    while at + 4 <= list.len() {
+        let n = rd16(list, at + 2).to_u64()
+        if at + 4 + n > list.len() { break }
+        if rd16(list, at) == 1 && n == 40 && list[at + 4..at + 12].eq(b"\x00\x20\x00\x01\x00\x01\x00\x20") { return .Some(list[at + 4..at + 44].to_vec()) }
+        at += 4 + n
+    }
+    .None
+}
+
+priv fn expand(prk: [u8], info: [u8], mut out: [u8]) {
+    // Fails only for an output longer than 8160 bytes.
+    let _ = try std.crypto.hkdf_sha256_expand_into(prk, info, mut out)
+}
+
+/// The DNS message in the ODoH response `resp` to the query with the plaintext `plain`, whose
+/// HPKE context exported `secret` (RFC 9230, 4.2).
+pub fn odoh_open(plain: [u8], secret: [u8], resp: [u8]) -> Option<std.bytes.Bytes> {
+    if resp.len() < 5 || resp[0] != 2 { return .None }
+    // Type, then the response nonce and the ciphertext, each with its length.
+    let sealed = 5 + rd16(resp, 1).to_u64()
+    if sealed > resp.len() || sealed + rd16(resp, sealed - 2).to_u64() != resp.len() { return .None }
+    let salt = std.bytes.Bytes.from_vec(plain.to_vec())
+    salt.push_bytes(resp[1..sealed - 2])
+    let prk = std.crypto.hkdf_sha256_extract(salt, secret)
+    let key = [0u8; 16]
+    let nonce = [0u8; 12]
+    expand(prk, b"odoh key", mut key)
+    expand(prk, b"odoh nonce", mut nonce)
+    let out = std.bytes.Bytes.new()
+    if (try std.crypto.aes_gcm_open(key, nonce, resp[0..sealed - 2], resp[sealed..], mut out)) is .Err(_) { return .None }
+    // The DNS message and the padding, each with its length; padding is zeros.
+    if out.len() < 4 { return .None }
+    let n = rd16(out, 0).to_u64()
+    if n < 12 || n + 4 > out.len() || rd16(out, n + 2).to_u64() != out.len() - n - 4 { return .None }
+    for i in n + 4..out.len() {
+        if out.byte(i) != 0 { return .None }
+    }
+    out.truncate(n + 2)
+    out.consume(2)
+    .Some(move out)
+}
+
+/// What opens the answer of one query.
+priv struct OdohRequest {
+    id: u64,
+    plain: std.bytes.Bytes,
+    secret: Vec<u8>,
+}
+
+/// Oblivious DoH (RFC 9230): queries are sealed for the target and go to the relay as DoH does,
+/// so the relay sees who asks and the target what is asked. The target's keys come from the target itself.
+pub linear struct Odoh {
+    relay: HttpLink,
+    /// The relay reported `Closed` and has no connection.
+    relay_down: bool,
+    target: OdohTarget,
+    base: u64,
+    /// The target's key config, see `odoh_config`, and its id. Empty: none yet.
+    config: Vec<u8>,
+    key_id: Vec<u8>,
+    /// The connection that fetches the keys, since when, what it has answered, and whether the request is sent.
+    fetch: Vec<TlsStream>,
+    fetch_since: u64,
+    fetch_rx: std.bytes.Bytes,
+    fetch_asked: bool,
+    next_fetch: u64,
+    /// An answer did not open, and the keys were asked again for it; until one opens.
+    stale: bool,
+    requests: Vec<OdohRequest>,
+    events: Vec<LinkEvent>,
+    down: bool,
+}
+
+pub fn Odoh.open(u: Upstream, mut io: LinkIo, base: u64, now: u64, keep_open: bool) -> Odoh needs { Tls, std.sys.Net, std.sys.Poll } fails { LinkError } {
+    let .Some(target) = u.target.clone() else { fail LinkError { why: "upstream ${u.url}: no target" } }
+    // The server makes the context of TLS over TCP for DoH upstreams only.
+    if io.tls is .None { io.tls = Tls.ctx() }
+    let path = "${u.path}${if u.path.contains("?") { "&" } else { "?" }}targethost=${target.authority}&targetpath=${target.path}"
+    let relay = HttpLink.open(u, path, ODOH_TYPE, mut io, base, now, keep_open)?
+    let l = Odoh { relay: move relay, relay_down: false, target, base, config: [], key_id: [], fetch: Vec.new_linear(), fetch_since: 0, fetch_rx: std.bytes.Bytes.new(), fetch_asked: false, next_fetch: 0, stale: false, requests: [], events: [], down: false }
+    l.fetch_start(mut io, now)
+    l
+}
+
+/// After `Closed`: a new connection to the relay if it has none, and to the target if its keys are missing.
+pub fn Odoh.reopen(mut l: Odoh, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } fails { LinkError } {
+    if l.relay_down { l.relay.reopen(mut io, now)? }
+    l.relay_down = false
+    l.down = false
+    if l.config.is_empty() && l.fetch.len_linear() == 0 { l.fetch_start(mut io, now) }
+}
+
+pub fn Odoh.ready(l: Odoh) -> bool { !l.config.is_empty() && !l.down && l.relay.ready() }
+
+priv fn Odoh.fetch_start(mut l: Odoh, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    l.fetch_since = now
+    let started: Option<TlsStream> = match io.tls {
+        .Some(ctx) => (try TlsStream.start(ctx, l.target.addr, l.target.host, ["http/1.1"])).ok(),
+        .None => .None,
+    }
+    let .Some(t) = move started else {
+        l.no_keys("cannot connect", mut io, now)
+        return
+    }
+    t.register(mut io.poller, l.base + KEYS_SLOT)
+    l.fetch.push_linear(move t)
+    l.fetch_rx.clear()
+    l.fetch_asked = false
+}
+
+priv fn Odoh.fetch_end(mut l: Odoh, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll } {
+    while l.fetch.len_linear() > 0 {
+        let .Ok(t) = try l.fetch.swap_remove(0) else { return }
+        io.unwatch(t.fd())
+        t.close()
+    }
+}
+
+/// No new keys: the old ones serve on and are asked again later; without any the link is down.
+priv fn Odoh.no_keys(mut l: Odoh, why: str, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    l.fetch_end(mut io)
+    l.next_fetch = now + KEYS_RETRY_NS
+    if !l.config.is_empty() { return }
+    if date_refusal(why) { io.clock_reason = why.clone() }
+    l.down = true
+    l.requests.clear()
+    l.events.push(.Closed { why: "no keys from the target ${l.target.host}: $why" })
+}
+
+/// Moves the key fetch on: sends the request once TLS is up and reads the answer.
+priv fn Odoh.fetch_step(mut l: Odoh, readable: bool, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    if l.fetch.len_linear() == 0 { return }
+    if readable { l.fetch[0].receive() }
+    if l.fetch[0].state() is .Up && !l.fetch_asked {
+        l.fetch_asked = true
+        let _ = l.fetch[0].write("GET /.well-known/odohconfigs HTTP/1.1\r\nHost: ${l.target.authority}\r\nAccept: */*\r\nConnection: close\r\n\r\n")
+    }
+    let buf = [0u8; 4096]
+    loop {
+        let n = l.fetch[0].read(mut buf)
+        if n == 0 || l.fetch_rx.len() > MAX_HEAD + MAX_ANSWER { break }
+        l.fetch_rx.push_bytes(buf[..n])
+    }
+    l.fetch[0].flush()
+    let closed = l.fetch[0].state() is .Closed
+    if !l.fetch_asked || l.fetch_rx.is_empty() {
+        if closed {
+            l.no_keys(l.fetch[0].why(), mut io, now)
+        } else if now >= l.fetch_since + WAIT_NS {
+            l.no_keys("no answer", mut io, now)
+        } else {
+            l.fetch[0].register(mut io.poller, l.base + KEYS_SLOT)
+        }
+        return
+    }
+    match h1_answer(l.fetch_rx, closed, "") {
+        .More => {
+            if now >= l.fetch_since + WAIT_NS {
+                l.no_keys("no answer", mut io, now)
+            } else {
+                l.fetch[0].register(mut io.poller, l.base + KEYS_SLOT)
+            }
+        }
+        .Interim { used } => l.fetch_rx.consume(used)
+        .Bad => l.no_keys("not an HTTP answer", mut io, now)
+        .Done { ok, body, .. } => {
+            let found: Option<Vec<u8>> = if ok { odoh_config(body) } else { .None }
+            let .Some(config) = move found else {
+                l.no_keys("it has no key that hemux can use at /.well-known/odohconfigs", mut io, now)
+                return
+            }
+            l.fetch_end(mut io)
+            let id = [0u8; 32]
+            expand(std.crypto.hkdf_sha256_extract(b"", config), b"odoh key id", mut id)
+            l.key_id = id.to_vec()
+            l.config = move config
+            l.next_fetch = now + KEYS_LIFE_NS
+        }
+    }
+}
+
+/// Seals `wire` for the target and gives it to the relay.
+pub fn Odoh.ask(mut l: Odoh, wire: [u8], mut io: LinkIo, now: u64) -> Option<u64> needs { Tls, std.sys.Net, std.sys.Poll } {
+    if !l.ready() || wire.len() > 65_000 { return .None }
+    // The query and zeros that fill it up to a multiple of 64 bytes, each with its length.
+    let plain = std.bytes.Bytes.new()
+    plain.push_u16_be(wire.len().to_u16())
+    plain.push_bytes(wire)
+    let pad = (64 - (wire.len() + 4) % 64) % 64
+    plain.push_u16_be(pad.to_u16())
+    plain.resize(plain.len() + pad, 0)
+    // Type 1, the key id, then the encapsulated key and the ciphertext; the first two are also signed.
+    let msg = std.bytes.Bytes.new()
+    msg.push_byte(1)
+    msg.push_u16_be(32)
+    msg.push_bytes(l.key_id)
+    let head = msg.len()
+    let sealed = plain.len() + 48
+    msg.push_u16_be(sealed.to_u16())
+    msg.resize(head + 2 + sealed, 0)
+    let aad = msg.view_of()[..head].to_vec()
+    let secret = [0u8; 16]
+    if Tls.hpke_seal(l.config.view_of()[8..], b"odoh query", aad, plain, b"odoh response", mut secret, mut msg.slice_mut(head + 2, head + 2 + sealed)).to_u64() != sealed { return .None }
+    let .Some(id) = l.relay.ask(msg, mut io, now) else { return .None }
+    l.requests.push(OdohRequest { id, plain: move plain, secret: secret.to_vec() })
+    .Some(id)
+}
+
+priv fn Odoh.take(mut l: Odoh, id: u64) -> Option<OdohRequest> {
+    let .Some(i) = (l.requests.find_index { r => r.id == id }) else { return .None }
+    (try l.requests.swap_remove(i)).ok()
+}
+
+pub fn Odoh.cancel(mut l: Odoh, id: u64, mut io: LinkIo) needs { Tls } {
+    let _ = l.take(id)
+    l.relay.cancel(id, mut io)
+}
+
+pub fn Odoh.receive(mut l: Odoh, slot: u64, ev: std.sys.PollEvent, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    if slot == KEYS_SLOT {
+        l.fetch_step(true, mut io, now)
+    } else {
+        l.relay.receive(slot, ev, mut io, now)
+    }
+}
+
+pub fn Odoh.flush(mut l: Odoh, mut io: LinkIo, now: u64) needs { Tls, std.sys.Net, std.sys.Poll } {
+    l.relay.flush(mut io, now)
+    l.fetch_step(false, mut io, now)
+    if !l.down && l.fetch.len_linear() == 0 && now >= l.next_fetch { l.fetch_start(mut io, now) }
+}
+
+pub fn Odoh.next_expiry(l: Odoh) -> u64 {
+    let own = if l.fetch.len_linear() > 0 { l.fetch_since + WAIT_NS } else if l.down { std.u64.MAX } else { l.next_fetch }
+    std.num.min(own, l.relay.next_expiry())
+}
+
+/// An answer could not be read: the target may have new keys, so they are asked again, once until one opens.
+priv fn Odoh.failed(mut l: Odoh, id: u64) -> Option<LinkEvent> {
+    l.next_fetch = if l.stale { std.num.min(l.next_fetch, l.fetch_since + KEYS_RETRY_NS) } else { 0 }
+    l.stale = true
+    .Some(.Failed { id })
+}
+
+pub fn Odoh.next_event(mut l: Odoh) -> Option<LinkEvent> {
+    if (try l.events.pop()) is .Ok(ev) { return .Some(move ev) }
+    while l.relay.next_event() is .Some(ev) {
+        match move ev {
+            .Answer { id, body } => {
+                let .Some(r) = l.take(id) else { continue }
+                let .Some(dns) = odoh_open(r.plain, r.secret, body) else { return l.failed(id) }
+                l.stale = false
+                return .Some(.Answer { id, body: move dns })
+            }
+            .Failed { id } => {
+                if l.take(id) is .Some(_) { return l.failed(id) }
+            }
+            .Closed { why } => {
+                l.relay_down = true
+                l.requests.clear()
+                return .Some(.Closed { why: "relay: $why" })
+            }
+        }
+    }
+    .None
+}
+
+pub fn Odoh.close(move l: Odoh, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll } {
+    l.fetch_end(mut io)
+    let Odoh { relay, fetch, .. } = move l
+    fetch.drain_with { move t => t.close() }
+    relay.close(mut io)
+}

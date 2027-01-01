@@ -1,0 +1,315 @@
+namespace hemux
+
+/// What a link tells the server about the requests it was asked, by request id.
+pub enum LinkEvent {
+    /// A DNS message; the server checks that it answers the question.
+    Answer { id: u64, body: std.bytes.Bytes },
+    /// This request got no usable answer; the link itself still works.
+    Failed { id: u64 },
+    /// The link is down and all its open requests are lost. The server calls `reopen` after the backoff.
+    Closed { why: str },
+}
+
+priv const MAX_BACKOFF_NS: u64 = 60_000_000_000
+priv const MIN_LIFE_NS: u64 = 5_000_000_000
+
+/// Poller tokens of one link: `base + slot` with `slot` below this.
+pub const LINK_SLOTS: u64 = 64
+
+/// Why a link cannot be opened, as text for the log.
+pub struct LinkError {
+    pub why: str,
+}
+
+/// What the server lends to every link function.
+pub linear struct LinkIo {
+    pub poller: std.sys.Poller,
+    /// Scratch for one packet; empty or stale between calls.
+    pub buf: std.bytes.Bytes,
+    /// The TLS context of the QUIC links, which holds a whole CA store: one item while `quic_links` is
+    /// not 0, made by the first link and freed with the last.
+    pub quic: Vec<quic.ClientTlsCtx>,
+    pub quic_links: u64,
+    /// Set when an upstream needs TLS over TCP.
+    pub tls: Option<TlsContext>,
+    /// A protocol sets this when a wrong clock can be the cause: a certificate refused for its dates
+    /// (the reason from `TlsStream.why`), or refused with no reason known. The server logs `clock_line` from it.
+    pub clock_reason: str,
+}
+
+/// Starts watching a socket of a link under `token` (`base + slot`). `writable` also asks for
+/// writable events: only while bytes wait to be sent, they come as long as the socket has room.
+pub fn LinkIo.watch(mut io: LinkIo, fd: std.os.Fd, token: u64, writable: bool) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut io.poller, fd.borrow(), std.sys.Token { raw: token }, link_interest(writable))?
+}
+
+/// Must come before the socket is closed.
+pub fn LinkIo.unwatch(mut io: LinkIo, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    let _ = try std.sys.Poll.deregister_fd(mut io.poller, fd)
+}
+
+priv fn link_interest(writable: bool) -> std.sys.Interest {
+    let i = std.sys.Interest.of(.Readable)
+    if writable { i.with(.Writable) } else { i }
+}
+
+/// The protocol part of a link: one item in the list that `Link.protocol` names, the others empty.
+/// Not an enum with payloads, because Blood cannot change an enum payload in place.
+pub linear struct Wire {
+    pub h3: Vec<H3>,
+    pub http: Vec<HttpLink>,
+    pub udp: Vec<Udp>,
+    pub doq: Vec<Doq>,
+    pub dnscrypt: Vec<Dnscrypt>,
+    pub odoh: Vec<Odoh>,
+    pub recursive: Vec<Recursive>,
+}
+
+priv fn Wire.empty() -> Wire {
+    Wire { h3: Vec.new_linear(), http: Vec.new_linear(), udp: Vec.new_linear(), doq: Vec.new_linear(), dnscrypt: Vec.new_linear(), odoh: Vec.new_linear(), recursive: Vec.new_linear() }
+}
+
+/// One upstream of any protocol. The server keeps what is common and knows only request ids and
+/// `LinkEvent`; everything of the protocol is in `wire`.
+///
+/// A protocol file has one `pub linear struct X` and these functions. None of them blocks.
+/// - `X.open(u: Upstream, mut io: LinkIo, base: u64, now: u64) -> X fails { LinkError }`
+/// - `x.reopen(mut io: LinkIo, now: u64) fails { LinkError }`: a new connection after `Closed`; on failure the old state stays
+/// - `x.ready() -> bool`: a query can be asked now (true for a connection that is made on demand)
+/// - `x.ask(wire: [u8], mut io: LinkIo, now: u64) -> Option<u64>`: the request id, `.None` when it cannot take the query
+/// - `x.cancel(id: u64, mut io: LinkIo)`: the answer is not wanted any more; no event follows
+/// - `x.receive(slot: u64, ev: std.sys.PollEvent, mut io: LinkIo, now: u64)`: the socket in `slot` has an event
+/// - `x.flush(mut io: LinkIo, now: u64)`: runs the timers that are due and sends what is ready
+/// - `x.next_expiry() -> u64`: its next timer, `std.u64.MAX` for none
+/// - `x.next_event() -> Option<LinkEvent>`
+/// - `X.close(move x: X, mut io: LinkIo)`
+/// `Link` is the only caller, so a protocol leaves out the arguments it has no use for.
+/// HTTP/3 and DoQ share the functions of the connection: they are in their `QuicPath`, the field `q`.
+///
+/// Sockets: a link has up to `LINK_SLOTS` of them and registers each itself with `io.watch(fd, base + slot, ..)`
+/// and calls `io.unwatch` before closing it. The server passes every event to
+/// `receive` with the slot. After `ask`, `cancel`, `receive` and a due timer the server reads `next_event`
+/// until `.None`, calls `flush` once and reads the events again.
+pub linear struct Link {
+    /// For the log: the upstream's URL without its path.
+    pub name: str,
+    pub protocol: Protocol,
+    /// It gave no usable answer: asked last until it gives a usable answer again.
+    pub failed: bool,
+    /// `ready()` was true on this connection, and since when.
+    pub up: bool,
+    pub up_since: u64,
+    /// When a closed link is opened again (0: it is open), and the wait before the try after that.
+    pub retry_at: u64,
+    pub backoff_ns: u64,
+    /// The server has to read its events and flush it.
+    pub dirty: bool,
+    /// What a protocol left in `io.clock_reason` during a call for this link, and when the clock
+    /// line was last logged for it.
+    pub clock_reason: str,
+    pub clock_logged: u64,
+    pub wire: Wire,
+}
+
+/// The URL up to its path, at most 40 bytes.
+priv fn link_name(url: str) -> str {
+    let host = (try url.find("://")).ok().unwrap_or(0)
+    let whole = (try url.find("#")).ok().unwrap_or(url.len())
+    let end = std.num.min((try url.find_from("/", std.num.min(host + 3, url.len()))).ok().unwrap_or(url.len()), whole)
+    url[..url.floor_char_boundary(std.num.min(end, 40))].clone()
+}
+
+/// Opens the link of `u` with the tokens from `base`. `first` is the upstream that is asked first
+/// and so worth keeping connected.
+pub fn Link.open(u: Upstream, mut io: LinkIo, base: u64, now: u64, first: bool) -> Link needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Random } fails { LinkError } {
+    let wire = Wire.empty()
+    match u.protocol {
+        .H3 => {
+            let made = try H3.open(u, mut io, base, now)
+            match move made {
+                .Ok(x) => wire.h3.push_linear(move x)
+                .Err(e) => {
+                    wire.close(mut io)
+                    fail e
+                }
+            }
+        }
+        .Https => {
+            let made = try HttpLink.open(u, u.path, DOH_TYPE, mut io, base, now, first)
+            match move made {
+                .Ok(x) => wire.http.push_linear(move x)
+                .Err(e) => {
+                    wire.close(mut io)
+                    fail e
+                }
+            }
+        }
+        .Quic => {
+            let made = try Doq.open(u, mut io, base, now)
+            match move made {
+                .Ok(x) => wire.doq.push_linear(move x)
+                .Err(e) => {
+                    wire.close(mut io)
+                    fail e
+                }
+            }
+        }
+        .Odoh => {
+            let made = try Odoh.open(u, mut io, base, now, first)
+            match move made {
+                .Ok(x) => wire.odoh.push_linear(move x)
+                .Err(e) => {
+                    wire.close(mut io)
+                    fail e
+                }
+            }
+        }
+        .Udp => wire.udp.push_linear(Udp.open(u, base))
+        .DnsCrypt => wire.dnscrypt.push_linear(Dnscrypt.open(u, mut io, base, now))
+        .Recursive => wire.recursive.push_linear(Recursive.open(base))
+    }
+    Link { name: link_name(u.url), protocol: u.protocol, failed: false, up: false, up_since: 0, retry_at: 0, backoff_ns: 0, dirty: true, clock_reason: "", clock_logged: 0, wire: move wire }
+}
+
+priv fn Wire.close(move w: Wire, mut io: LinkIo) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll } {
+    let Wire { h3, http, udp, doq, dnscrypt, odoh, recursive } = move w
+    doq.drain_with { move x => x.close(mut io) }
+    dnscrypt.drain_with { move x => x.close(mut io) }
+    odoh.drain_with { move x => x.close(mut io) }
+    h3.drain_with { move x => x.close(mut io) }
+    http.drain_with { move x => x.close(mut io) }
+    udp.drain_with { move x => x.close(mut io) }
+    recursive.drain_with { move x => x.close(mut io) }
+}
+
+pub fn Link.close(move l: Link, mut io: LinkIo) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll } {
+    let Link { wire, .. } = move l
+    wire.close(mut io)
+}
+
+/// The link is down: it is opened again at once after a connection that worked for a while,
+/// then after 1 s, 2 s, up to a minute.
+pub fn Link.down(mut l: Link, now: u64) {
+    // The end of a connection that worked for a while says nothing against the upstream: it keeps its place.
+    if l.up && now - l.up_since >= MIN_LIFE_NS { l.backoff_ns = 0 } else { l.failed = true }
+    l.up = false
+    l.dirty = false
+    l.retry_at = now + l.backoff_ns
+    l.backoff_ns = std.num.clamp(l.backoff_ns * 2, 1_000_000_000, MAX_BACKOFF_NS)
+}
+
+priv fn Link.keep_reason(mut l: Link, mut io: LinkIo) {
+    if !io.clock_reason.is_empty() { l.clock_reason = std.mem.take(mut io.clock_reason) }
+}
+
+/// A new connection for a link that is down. False: it stays down until the next try.
+pub fn Link.reopen(mut l: Link, mut io: LinkIo, now: u64) -> bool needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let ok = match l.protocol {
+        .H3 => (try l.wire.h3[0].q.reopen(mut io, now)) is .Ok(_),
+        .Quic => (try l.wire.doq[0].q.reopen(mut io, now)) is .Ok(_),
+        .Https => (try l.wire.http[0].reopen(mut io, now)) is .Ok(_),
+        .Odoh => (try l.wire.odoh[0].reopen(mut io, now)) is .Ok(_),
+        .DnsCrypt => l.wire.dnscrypt[0].reopen(mut io, now),
+        _ => true,
+    }
+    l.keep_reason(mut io)
+    l.retry_at = if ok { 0 } else { now + l.backoff_ns }
+    // Without a route each try fails at once: wait longer each time.
+    if !ok { l.backoff_ns = std.num.min(l.backoff_ns * 2, MAX_BACKOFF_NS) }
+    l.dirty = ok
+    ok
+}
+
+/// Whether a query can be asked now.
+pub fn Link.ready(l: Link) -> bool needs { quic.Native } {
+    l.retry_at == 0 && match l.protocol {
+        .H3 => l.wire.h3[0].q.ready(),
+        .Quic => l.wire.doq[0].q.ready(),
+        .Https => l.wire.http[0].ready(),
+        .Odoh => l.wire.odoh[0].ready(),
+        .DnsCrypt => l.wire.dnscrypt[0].ready(),
+        _ => true,
+    }
+}
+
+/// Sends the DNS query `wire`; the request id is `.None` when the link cannot take it.
+pub fn Link.ask(mut l: Link, wire: [u8], mut io: LinkIo, now: u64) -> Option<u64> needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let id = match l.protocol {
+        .H3 => l.wire.h3[0].ask(wire, now),
+        .Quic => l.wire.doq[0].ask(wire, mut io, now),
+        .Odoh => l.wire.odoh[0].ask(wire, mut io, now),
+        .DnsCrypt => l.wire.dnscrypt[0].ask(wire, mut io, now),
+        .Https => l.wire.http[0].ask(wire, mut io, now),
+        .Udp => l.wire.udp[0].ask(wire, mut io, now),
+        .Recursive => l.wire.recursive[0].ask(wire, mut io, now),
+    }
+    l.keep_reason(mut io)
+    // A refused query leaves nothing to send; dirty here would make the server ask it again in the same turn.
+    if id is .Some(_) { l.dirty = true }
+    id
+}
+
+pub fn Link.cancel(mut l: Link, id: u64, mut io: LinkIo) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll } {
+    l.dirty = true
+    match l.protocol {
+        .H3 => l.wire.h3[0].cancel(id)
+        .Quic => l.wire.doq[0].cancel(id)
+        .Odoh => l.wire.odoh[0].cancel(id, mut io)
+        .DnsCrypt => l.wire.dnscrypt[0].cancel(id, mut io)
+        .Https => l.wire.http[0].cancel(id, mut io)
+        .Udp => l.wire.udp[0].cancel(id, mut io)
+        .Recursive => l.wire.recursive[0].cancel(id, mut io)
+    }
+    l.keep_reason(mut io)
+}
+
+pub fn Link.receive(mut l: Link, slot: u64, ev: std.sys.PollEvent, mut io: LinkIo, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    l.dirty = true
+    match l.protocol {
+        .H3 => l.wire.h3[0].q.receive(mut io, now)
+        .Quic => l.wire.doq[0].q.receive(mut io, now)
+        .Odoh => l.wire.odoh[0].receive(slot, ev, mut io, now)
+        .DnsCrypt => l.wire.dnscrypt[0].receive(slot, ev, mut io, now)
+        .Https => l.wire.http[0].receive(slot, ev, mut io, now)
+        .Udp => l.wire.udp[0].receive(slot, ev, mut io, now)
+        .Recursive => l.wire.recursive[0].receive(slot, ev, mut io, now)
+    }
+    l.keep_reason(mut io)
+}
+
+pub fn Link.flush(mut l: Link, mut io: LinkIo, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    match l.protocol {
+        .H3 => l.wire.h3[0].q.flush(mut io, now)
+        .Quic => l.wire.doq[0].q.flush(mut io, now)
+        .Odoh => l.wire.odoh[0].flush(mut io, now)
+        .DnsCrypt => l.wire.dnscrypt[0].flush(mut io, now)
+        .Https => l.wire.http[0].flush(mut io, now)
+        .Udp => l.wire.udp[0].flush(mut io, now)
+        .Recursive => l.wire.recursive[0].flush(mut io, now)
+    }
+    l.keep_reason(mut io)
+}
+
+pub fn Link.next_expiry(l: Link) -> u64 needs { quic.Native } {
+    match l.protocol {
+        .H3 => l.wire.h3[0].q.next_expiry(),
+        .Quic => l.wire.doq[0].q.next_expiry(),
+        .Odoh => l.wire.odoh[0].next_expiry(),
+        .DnsCrypt => l.wire.dnscrypt[0].next_expiry(),
+        .Https => l.wire.http[0].next_expiry(),
+        .Udp => l.wire.udp[0].next_expiry(),
+        .Recursive => l.wire.recursive[0].next_expiry(),
+    }
+}
+
+pub fn Link.next_event(mut l: Link) -> Option<LinkEvent> needs { quic.Native } {
+    match l.protocol {
+        .H3 => l.wire.h3[0].next_event(),
+        .Quic => l.wire.doq[0].next_event(),
+        .Odoh => l.wire.odoh[0].next_event(),
+        .DnsCrypt => l.wire.dnscrypt[0].next_event(),
+        .Https => l.wire.http[0].next_event(),
+        .Udp => l.wire.udp[0].next_event(),
+        .Recursive => l.wire.recursive[0].next_event(),
+    }
+}

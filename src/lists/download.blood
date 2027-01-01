@@ -1,0 +1,342 @@
+namespace hemux
+
+priv const BUF: u64 = 16_384
+priv const MAX_REDIRECTS: u64 = 5
+priv const LIMIT_NS: u64 = 180_000 * MS
+
+priv struct DownloadError {
+    why: str,
+}
+
+/// How a download stands after a step.
+pub enum DownloadState {
+    Running,
+    /// The new list is in place.
+    Done,
+    /// The good copy is untouched. `lookup`: the host name did not resolve.
+    Failed { why: str, lookup: bool },
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Lookup, Connect, Talk, Check }
+
+/// Fetches one https link into a file, a small step at a time.
+pub linear struct Download {
+    pub source: str,
+    path: str,
+    tmp: str,
+    pub deadline: u64,
+    stage: Stage,
+    host: str,
+    authority: str,
+    port: u16,
+    target: str,
+    redirects: u64,
+    /// The DNS query not yet taken, and the question its answer must repeat.
+    query: Option<std.bytes.Bytes>,
+    question: std.bytes.Bytes,
+    addr: Option<std.sys.SocketAddr>,
+    tls: Vec<TlsStream>,
+    sent: bool,
+    /// The reply head so far; `framing` is set once it is complete.
+    head: std.bytes.Bytes,
+    framing: Option<http.BodyFraming>,
+    chunks: http.ChunkedDecoder,
+    size: u64,
+    /// The check of the temp file.
+    at: u64,
+    skipping: bool,
+    piece: std.bytes.Bytes,
+    failed: str,
+    lookup_failed: bool,
+    /// The next step has something to do without an event.
+    pub urgent: bool,
+}
+
+pub fn Download.start(source: str, path: str, now: u64) -> Download {
+    let d = Download {
+        source: source.clone(), path: path.clone(), tmp: "$path.tmp", deadline: now + LIMIT_NS, stage: .Lookup,
+        host: "", authority: "", port: 443, target: "", redirects: 0,
+        query: .None, question: std.bytes.Bytes.new(), addr: .None, tls: Vec.new_linear(), sent: false,
+        head: std.bytes.Bytes.new(), framing: .None, chunks: http.ChunkedDecoder.new(), size: 0,
+        at: 0, skipping: false, piece: std.bytes.Bytes.new(), failed: "", lookup_failed: false, urgent: true,
+    }
+    if (try d.go(source)) is .Err(e) { d.failed = e.why.clone() }
+    d
+}
+
+/// Takes up `url`: the host is looked up unless it is an IP address.
+priv fn Download.go(mut d: Download, url: str) fails { DownloadError } {
+    let u = http.parse_url(url) catch { _ => fail DownloadError { why: "not a valid link" } }
+    if !(u.scheme is .Https) { fail DownloadError { why: "redirected to a link that is not https" } }
+    let host: str = if u.host.starts_with("[") && u.host.ends_with("]") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
+    d.authority = if u.port == 443 { u.host.clone() } else { "${u.host}:${u.port}" }
+    d.host = host.clone()
+    d.port = u.port
+    d.target = u.target.clone()
+    d.sent = false
+    d.head.clear()
+    d.framing = .None
+    d.urgent = true
+    if (try std.sys.SocketAddr.parse_ip(host, u.port)) is .Ok(addr) {
+        d.addr = .Some(addr)
+        d.stage = .Connect
+        return
+    }
+    let wire = [0u8; 256]
+    let n = domain_wire(std.bytes.of_str(host), mut wire)
+    if n == 0 { fail DownloadError { why: "'$host' is not a host name" } }
+    d.question.clear()
+    d.question.push_bytes(wire[..n])
+    // shortcut: asks for an IPv4 address only, ask AAAA too if a list host has none.
+    d.question.push_u16_be(TYPE_A)
+    d.question.push_u16_be(1)
+    let query = std.bytes.Bytes.new()
+    query.push_u16_be(0)
+    query.push_u16_be(0x0100)
+    query.push_u16_be(1)
+    query.push_u16_be(0)
+    query.push_u32_be(0)
+    query.push_bytes(d.question.view_of())
+    d.query = .Some(move query)
+    d.addr = .None
+    d.stage = .Lookup
+}
+
+/// The DNS query to answer, once.
+pub fn Download.query(mut d: Download) -> Option<std.bytes.Bytes> { std.mem.replace(mut d.query, .None) }
+
+/// The first A record of the answer to `d.question`.
+priv fn first_address(resp: [u8], from: u64) -> Option<u32> {
+    let count = (resp[6].to_u64() << 8) | resp[7].to_u64()
+    let at = from
+    for _ in 0..count {
+        while at < resp.len() && resp[at] != 0 && resp[at] < 0xC0 { at += 1 + resp[at].to_u64() }
+        if at >= resp.len() { return .None }
+        at += if resp[at] == 0 { 1 } else { 2 }
+        if at + 10 > resp.len() { return .None }
+        let kind = (resp[at].to_u16() << 8) | resp[at + 1].to_u16()
+        let len = (resp[at + 8].to_u64() << 8) | resp[at + 9].to_u64()
+        at += 10
+        if at + len > resp.len() { return .None }
+        if kind == TYPE_A && len == 4 {
+            return .Some((resp[at].to_u32() << 24) | (resp[at + 1].to_u32() << 16) | (resp[at + 2].to_u32() << 8) | resp[at + 3].to_u32())
+        }
+        at += len
+    }
+    .None
+}
+
+pub fn Download.resolved(mut d: Download, resp: [u8]) {
+    let end = 12 + d.question.len()
+    // An answer for another download is not ours.
+    if !(d.stage == .Lookup) || resp.len() < end || !resp[12..end].eq(d.question.view_of()) { return }
+    d.urgent = true
+    let found: Option<u32> = if (resp[3] & 0x0F) == 0 { first_address(resp, end) } else { .None }
+    match found {
+        .Some(bits) => {
+            d.addr = .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(bits), d.port))
+            d.stage = .Connect
+        }
+        .None => {
+            d.failed = "cannot look up ${d.host}"
+            d.lookup_failed = true
+        }
+    }
+}
+
+/// The socket has an event.
+pub fn Download.receive(mut d: Download, ev: std.sys.PollEvent) needs { Tls, std.sys.Net } {
+    if d.tls.len_linear() == 0 { return }
+    if ev.writable { d.tls[0].flush() }
+    if ev.readable || ev.hangup || ev.error { d.tls[0].receive() }
+}
+
+/// Does what can be done now. `io.tls` must be set.
+pub fn Download.step(mut d: Download, mut io: LinkIo, now: u64) -> DownloadState needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    d.urgent = false
+    let got: Option<bool> = try {
+        if !d.failed.is_empty() { fail DownloadError { why: d.failed.clone() } }
+        if now >= d.deadline { fail DownloadError { why: "not finished after 180 s" } }
+        .Some(d.advance(mut io)?)
+    } catch {
+        DownloadError { why } => {
+            d.failed = why.clone()
+            .None
+        }
+        std.sys.IoError { kind, .. } => {
+            d.failed = "${kind.message()}"
+            .None
+        }
+    }
+    match got {
+        .Some(done) => if done { .Done } else { .Running },
+        .None => .Failed { why: d.failed.clone(), lookup: d.lookup_failed },
+    }
+}
+
+priv fn Download.advance(mut d: Download, mut io: LinkIo) -> bool needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { DownloadError, std.sys.IoError } {
+    match d.stage {
+        .Lookup => {}
+        .Connect => {
+            let .Some(ctx) = io.tls else { fail DownloadError { why: "TLS is not set up" } }
+            let .Some(addr) = d.addr else { fail DownloadError { why: "no address" } }
+            d.tls.push_linear(TlsStream.start(ctx, addr, d.host, ["http/1.1"])?)
+            d.stage = .Talk
+            d.talk(mut io)?
+        }
+        .Talk => d.talk(mut io)?
+        .Check => return d.check()?
+    }
+    false
+}
+
+priv fn Download.talk(mut d: Download, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { DownloadError, std.sys.IoError } {
+    if d.tls[0].state() is .Up && !d.sent {
+        let request = "GET ${d.target} HTTP/1.1\r\nHost: ${d.authority}\r\nUser-Agent: hemux\r\nConnection: close\r\n\r\n"
+        let _ = d.tls[0].write(std.bytes.of_str(request))
+        d.sent = true
+    }
+    d.tls[0].flush()
+    let buf = [0u8; 16384]
+    while d.stage == .Talk && d.tls.len_linear() > 0 {
+        let n = d.tls[0].read(mut buf)
+        if n == 0 { break }
+        d.take(buf[..n], mut io)?
+    }
+    if d.stage != .Talk || d.tls.len_linear() == 0 { return }
+    if d.tls[0].state() is .Closed {
+        let why = d.tls[0].why()
+        fail DownloadError { why: if d.sent { "cut short: $why" } else { why } }
+    }
+    d.tls[0].register(mut io.poller, TOKEN_LISTS)
+}
+
+priv fn Download.hang_up(mut d: Download, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll } {
+    while d.tls.len_linear() > 0 {
+        let .Ok(t) = try d.tls.swap_remove(0) else { return }
+        io.unwatch(t.fd())
+        t.close()
+    }
+}
+
+/// Decrypted bytes of the reply.
+priv fn Download.take(mut d: Download, bytes: [u8], mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { DownloadError, std.sys.IoError } {
+    if d.framing is .Some(_) {
+        d.body(bytes, mut io)?
+        return
+    }
+    if d.head.len() + bytes.len() > BUF * 2 { fail DownloadError { why: "the reply head is too large" } }
+    d.head.push_bytes(bytes)
+    loop {
+        let rx = d.head.view_of()
+        let end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n") + 4
+        if end > rx.len() { return }
+        let head = http.parse_reply_head(rx[..end], false) catch { _ => fail DownloadError { why: "not an HTTP reply" } }
+        if head.status < 200 {
+            d.head.consume(end)
+            continue
+        }
+        let s = head.status
+        if s == 301 || s == 302 || s == 303 || s == 307 || s == 308 {
+            d.redirect(header(head.headers, "location"), mut io)?
+            return
+        }
+        if s != 200 { fail DownloadError { why: "the server answered $s" } }
+        let coding = header(head.headers, "content-encoding")
+        if !coding.is_empty() && !std.text.eq_ignore_ascii_case(coding, "identity") {
+            fail DownloadError { why: "the server sent it compressed" }
+        }
+        match head.framing {
+            .UntilClose => fail DownloadError { why: "the server does not say how long it is" }
+            .Sized { len } => if len > MAX_LIST_FILE { fail DownloadError { why: "larger than 64 MB" } }
+            _ => {}
+        }
+        std.sys.Fs.write(d.tmp, [])?
+        d.size = 0
+        d.chunks = http.ChunkedDecoder.new()
+        d.framing = .Some(head.framing)
+        let rest = std.mem.take(mut d.head)
+        d.body(rest.view_of()[end..], mut io)?
+        return
+    }
+}
+
+priv fn Download.redirect(mut d: Download, location: str, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll } fails { DownloadError } {
+    if location.is_empty() { fail DownloadError { why: "a redirect without a target" } }
+    d.redirects += 1
+    if d.redirects > MAX_REDIRECTS { fail DownloadError { why: "more than $MAX_REDIRECTS redirects" } }
+    let lower = std.text.ascii_lower_str(location)
+    let url: str = if lower.starts_with("https://") || lower.starts_with("http://") {
+        location.clone()
+    } else if location.starts_with("//") {
+        "https:$location"
+    } else if location.starts_with("/") {
+        "https://${d.authority}$location"
+    } else {
+        let path = (try d.target.find("?")).ok().unwrap_or(d.target.len())
+        let dir = loop (i: u64 = path) {
+            if i == 0 || d.target.byte(i - 1) == '/' { break i }
+            continue(i - 1)
+        }
+        "https://${d.authority}${d.target[..dir]}$location"
+    }
+    d.hang_up(mut io)
+    d.go(url)?
+}
+
+priv fn Download.body(mut d: Download, bytes: [u8], mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Fs } fails { DownloadError, std.sys.IoError } {
+    let .Some(framing) = d.framing else { return }
+    let done = false
+    match framing {
+        .Sized { len } => {
+            let n = std.num.min(bytes.len(), len - d.size)
+            d.keep(bytes[..n])?
+            done = d.size == len
+        }
+        .Chunked => {
+            let out = std.bytes.Bytes.with_capacity(bytes.len())
+            let _ = d.chunks.feed_bounded(bytes, mut out, MAX_LIST_FILE) catch { _ => fail DownloadError { why: "a bad chunked body" } }
+            d.keep(out.view_of())?
+            done = d.chunks.is_done()
+        }
+        _ => done = true
+    }
+    if done {
+        d.hang_up(mut io)
+        d.stage = .Check
+        d.urgent = true
+    }
+}
+
+priv fn Download.keep(mut d: Download, bytes: [u8]) needs { std.sys.Fs } fails { DownloadError, std.sys.IoError } {
+    if bytes.len() == 0 { return }
+    d.size += bytes.len()
+    if d.size > MAX_LIST_FILE { fail DownloadError { why: "larger than 64 MB" } }
+    let fd = std.sys.Fs.open(d.tmp, .Append)?
+    defer std.sys.Fs.close_quiet(fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Reads the new file until a usable rule shows, then puts it in place.
+priv fn Download.check(mut d: Download) -> bool needs { std.sys.Fs } fails { DownloadError, std.sys.IoError } {
+    d.urgent = true
+    let fd = std.sys.Fs.open(d.tmp, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(fd)
+    let found = Rules {}
+    let end = take_piece(fd, mut d.at, mut d.skipping, mut d.piece, std.u64.MAX, mut found)?
+    if found.rules > 0 {
+        std.sys.Fs.rename(d.tmp, d.path)?
+        return true
+    }
+    if end { fail DownloadError { why: "it has no usable rule" } }
+    false
+}
+
+/// Ends the download, finished or not, and removes what is left of it.
+pub fn Download.close(move d: Download, mut io: LinkIo) needs { Tls, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    d.hang_up(mut io)
+    let Download { tmp, tls, .. } = move d
+    tls.drain_with { move t => t.close() }
+    let _ = try std.sys.Fs.remove(tmp)
+}

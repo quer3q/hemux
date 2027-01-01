@@ -1,0 +1,480 @@
+namespace hemux
+
+/// The root key 38696 as its DS record: the SHA-256 digest stands for the whole key.
+priv const ROOT_DS: str = ". IN DS 38696 8 2 683D2D0ACB8C9B712A1948B27F741219298D0A450D612C483AF444A4C0FB2B16"
+/// For tests: one DS record as text that replaces the root key.
+priv const ROOT_DS_ENV: str = "HEMUX_ROOT_DS"
+priv const MAX_ZONES: u64 = 64
+/// Signature checks for one client question.
+pub const MAX_SIGNATURE_CHECKS: u64 = 128
+priv const MAX_CHAIN: u64 = 12
+/// No real answer has more records; checking thousands would hold up every other question.
+priv const MAX_CHECKED_RECORDS: u64 = 512
+/// How long a zone is taken as unsigned at most.
+priv const UNSIGNED_SECS: u64 = 300
+
+priv const ZONE_UNKNOWN: u8 = 0
+/// The parent has DS records for it.
+priv const ZONE_SIGNED: u8 = 1
+/// The parent proves a delegation without DS, or lists only keys hemux cannot check.
+priv const ZONE_UNSIGNED: u8 = 2
+/// The parent proves that no zone starts at this name.
+priv const ZONE_NO_CUT: u8 = 3
+
+/// What is known about a name where a zone may start. Times are Unix seconds.
+priv struct ZoneTrust {
+    name: Vec<u8>,
+    state: u8,
+    ds: Vec<Vec<u8>>,
+    state_until: u64,
+    /// The DNSKEY records that were checked against `ds`.
+    keys: Vec<Vec<u8>>,
+    keys_until: u64,
+}
+
+/// The result of checking one answer.
+pub enum Checked {
+    /// Every set is signed down from the root key. `ttl`: seconds it may be kept;
+    /// `keep`: the records that were checked.
+    Secure { ttl: u32, keep: Vec<u64> },
+    /// Proven to come from an unsigned zone.
+    Unsigned,
+    Wrong,
+    /// Ask this DS or DNSKEY question, then check the answer again.
+    Need { name: Vec<u8>, rtype: u16 },
+}
+
+/// The DNSSEC checker: pure over the records it is given, plus the zones it has already checked.
+pub struct Validator {
+    priv zones: Vec<ZoneTrust>,
+    /// The entry that makes room next, from 1: the root's stays.
+    priv victim: u64,
+    /// The root key comes from the environment.
+    pub test_root: bool,
+    /// Set when a signature was refused for its dates, as text for the clock line.
+    pub dated: str,
+}
+
+/// DS record data from text such as `. IN DS 38696 8 2 683D...`.
+priv fn ds_from_text(text: str) -> Option<Vec<u8>> {
+    let words = std.text.split_whitespace(text)
+    let at = words.find_index { w => w == "DS" }? + 1
+    if at + 4 > words.len() { return .None }
+    let out: Vec<u8> = []
+    let tag = (try std.num.parse_u64(words[at])).ok()?
+    let alg = (try std.num.parse_u64(words[at + 1])).ok()?
+    let digest = (try std.num.parse_u64(words[at + 2])).ok()?
+    if tag > 65_535 || alg > 255 || digest > 255 { return .None }
+    out.push_u16_be(tag.to_u16())
+    out.push(alg.to_u8())
+    out.push(digest.to_u8())
+    for i in at + 3..words.len() { out.push_bytes((try std.enc.hex_decode_vec(words[i])).ok()?) }
+    .Some(out)
+}
+
+/// A checker that trusts the root key in the code.
+pub fn Validator.new() -> Validator { Validator.with_root(ds_from_text(ROOT_DS) ?? [], false) }
+
+/// For tests: trusts the DS record in `HEMUX_ROOT_DS` instead, when there is one. True when it does.
+pub fn Validator.use_test_root(mut v: Validator) -> bool needs { std.sys.Env } {
+    let .Some(text) = std.sys.Env.var(ROOT_DS_ENV) else { return false }
+    let .Some(ds) = ds_from_text(text) else { return false }
+    v = Validator.with_root(move ds, true)
+    true
+}
+
+/// A checker that trusts the root key with the DS record data `ds`.
+pub fn Validator.with_root(move ds: Vec<u8>, test_root: bool) -> Validator {
+    Validator { zones: [ZoneTrust { name: [0], state: ZONE_SIGNED, ds: [move ds], state_until: std.u64.MAX, keys: [], keys_until: 0 }], victim: 1, test_root, dated: "" }
+}
+
+priv fn Validator.find(v: Validator, name: [u8]) -> Option<u64> {
+    v.zones.find_index { z => z.name.view_of().eq(name) }
+}
+
+priv fn Validator.state(v: Validator, name: [u8], now: u64) -> u8 {
+    let .Some(i) = v.find(name) else { return ZONE_UNKNOWN }
+    if v.zones[i].state_until > now { v.zones[i].state } else { ZONE_UNKNOWN }
+}
+
+/// The entry of `name`; a new one takes the places in turn, never the root's. With the entry that ends first,
+/// two short-lived zones of one answer would push each other out for ever.
+priv fn Validator.entry(mut v: Validator, name: [u8]) -> u64 {
+    if v.find(name) is .Some(i) { return i }
+    let fresh = ZoneTrust { name: name.to_vec(), state: ZONE_UNKNOWN, ds: [], state_until: 0, keys: [], keys_until: 0 }
+    if v.zones.len() < MAX_ZONES {
+        v.zones.push(move fresh)
+        return v.zones.len() - 1
+    }
+    let victim = v.victim
+    v.victim = if victim + 1 < MAX_ZONES { victim + 1 } else { 1 }
+    v.zones[victim] = move fresh
+    victim
+}
+
+priv fn Validator.set_state(mut v: Validator, name: [u8], state: u8, move ds: Vec<Vec<u8>>, until: u64) {
+    if name.len() <= 1 { return }
+    let i = v.entry(name)
+    // Keys that were checked against other DS records are not this zone's keys any more.
+    if v.zones[i].state != state || v.zones[i].ds != ds { v.zones[i].keys_until = 0 }
+    v.zones[i].state = state
+    v.zones[i].ds = move ds
+    v.zones[i].state_until = until
+}
+
+/// The records of one name and type in one section, with the signatures over them.
+priv struct RrSet {
+    section: u8,
+    name: Vec<u8>,
+    rtype: u16,
+    at: Vec<u64>,
+    sigs: Vec<u64>,
+}
+
+priv fn rrsets(rrs: [Rr]) -> Vec<RrSet> {
+    let sets: Vec<RrSet> = []
+    for pass in 0..2u64 {
+        for i in 0..rrs.len() {
+            let r = rrs[i]
+            let sig = r.rtype == TYPE_RRSIG
+            if sig != (pass == 1) || r.section > 2 || (sig && r.rdata.len() < 19) { continue }
+            let rtype = if sig { rd16(r.rdata, 0) } else { r.rtype }
+            let known = sets.find_index { s => s.section == r.section && s.rtype == rtype && s.name == r.name }
+            match known {
+                .Some(si) => { if sig { sets[si].sigs.push(i) } else { sets[si].at.push(i) } }
+                // A signature without its records is of no use.
+                .None => { if !sig { sets.push(RrSet { section: r.section, name: r.name.clone(), rtype, at: [i], sigs: [] }) } }
+            }
+        }
+    }
+    sets
+}
+
+/// A signature that holds.
+priv struct Signed {
+    zone: Vec<u8>,
+    /// Unix seconds when it ends.
+    until: u64,
+    /// The least of the TTLs the records and the signature came with and the signature's original TTL.
+    ttl: u32,
+    /// The labels of the wildcard's parent when the answer was made from a wildcard.
+    wildcard: Option<u64>,
+}
+
+priv enum Trust {
+    Secure(Signed),
+    Unsigned,
+    Wrong,
+    Need { name: Vec<u8>, rtype: u16 },
+}
+
+priv enum Keys {
+    Have(Vec<Vec<u8>>),
+    Unsigned,
+    Wrong,
+    Need { name: Vec<u8>, rtype: u16 },
+}
+
+/// The question that is being answered.
+priv struct Asked {
+    name: Vec<u8>,
+    rtype: u16,
+}
+
+/// Whether `a` is later than `b` in the 32-bit time of signatures (RFC 1982).
+priv fn later(a: u64, b: u64) -> bool {
+    let d = (a + 0x1_0000_0000 - b) & 0xFFFF_FFFF
+    d != 0 && d < 0x8000_0000
+}
+
+/// Checks the signatures over `set` with the keys of `zone`. `.None`: no signature holds.
+priv fn Validator.verify(mut v: Validator, rrs: [Rr], set: RrSet, keys: [Vec<u8>], zone: [u8], now: u64, mut budget: u64) -> Option<Signed> needs { Tls } {
+    if !name_under(set.name, zone) { return .None }
+    let star = set.name.len() > 2 && set.name[0] == 1 && set.name[1] == '*'
+    let owner_labels = name_labels(set.name) - (if star { 1 } else { 0 })
+    let data = std.bytes.Bytes.new()
+    let now32 = now & 0xFFFF_FFFF
+    let received = std.u32.MAX
+    for i in set.at { received = std.num.min(received, rrs[i].ttl) }
+    for si in set.sigs {
+        let sig = rrs[si].rdata.view_of()
+        let head: Vec<u8> = sig[0..18].to_vec()
+        let .Ok(sig_at) = try name_at(sig, 18, true, mut head) else { continue }
+        let labels = sig[3].to_u64()
+        if !head.view_of()[18..].eq(zone) || labels > owner_labels { continue }
+        let ends = rd32(sig, 8).to_u64()
+        if later(now32, ends) {
+            v.dated = "DNSSEC signature expired"
+            continue
+        }
+        if later(rd32(sig, 12).to_u64(), now32) {
+            v.dated = "DNSSEC signature not valid yet"
+            continue
+        }
+        let ttl = rd32(sig, 4)
+        let rdatas: Vec<Vec<u8>> = []
+        for i in set.at { rdatas.push(rrs[i].rdata.clone()) }
+        let wild = labels < owner_labels
+        signed_data(head, if wild { wildcard_of(set.name, labels) } else { set.name.clone() }, set.rtype, ttl, move rdatas, mut data)
+        // Two keys can share a tag, so every one that fits is tried.
+        for key in keys {
+            if key.len() < 4 || (key[0] & 1) == 0 || (key[1] & 0x80) != 0 || key[2] != 3 || key[3] != sig[2] || key_tag(key) != rd16(sig, 16) { continue }
+            if budget == 0 { return .None }
+            budget -= 1
+            if Tls.verify(sig[2].to_i32(), key.view_of()[4..], data, sig[sig_at..]) == 1 {
+                return .Some(Signed { zone: zone.to_vec(), until: now + ((ends + 0x1_0000_0000 - now32) & 0xFFFF_FFFF), ttl: std.num.min(ttl, std.num.min(received, rrs[si].ttl)), wildcard: if wild { .Some(labels) } else { .None } })
+            }
+            // A check that fails costs 8: a hostile answer cannot spend the whole budget on them.
+            budget = budget.saturating_sub(7)
+        }
+    }
+    .None
+}
+
+/// The checked keys of `zone`. Only the answer to the zone's own DNSKEY question can bring new ones.
+priv fn Validator.keys_of(mut v: Validator, zone: [u8], asked: Asked, rrs: [Rr], sets: [RrSet], now: u64, mut budget: u64) -> Keys needs { Tls } {
+    if v.find(zone) is .Some(i) && v.zones[i].keys_until > now { return .Have(v.zones[i].keys.clone()) }
+    if v.state(zone, now) == ZONE_UNSIGNED { return .Unsigned }
+    if asked.rtype != TYPE_DNSKEY || !asked.name.view_of().eq(zone) { return .Need { name: zone.to_vec(), rtype: TYPE_DNSKEY } }
+    let .Some(si) = sets.find_index { s => s.section == 1 && s.rtype == TYPE_DNSKEY && s.name.view_of().eq(zone) } else { return .Wrong }
+    let state = v.state(zone, now)
+    if state == ZONE_UNKNOWN { return .Need { name: zone.to_vec(), rtype: TYPE_DS } }
+    if state == ZONE_UNSIGNED { return .Unsigned }
+    if state == ZONE_NO_CUT { return .Wrong }
+    let .Some(zi) = v.find(zone) else { return .Wrong }
+    let all: Vec<Vec<u8>> = []
+    let anchored: Vec<Vec<u8>> = []
+    for i in sets[si].at {
+        all.push(rrs[i].rdata.clone())
+        if (v.zones[zi].ds.any { ds => ds_matches(zone, rrs[i].rdata, ds) }) { anchored.push(rrs[i].rdata.clone()) }
+    }
+    let .Some(signed) = v.verify(rrs, sets[si], anchored, zone, now, mut budget) else { return .Wrong }
+    let i = v.entry(zone)
+    v.zones[i].keys = all.clone()
+    // One second at least, for the answer that waits for these keys. Not past the DS set they were checked against.
+    v.zones[i].keys_until = std.num.min(std.num.min(signed.until, v.zones[i].state_until), now + std.num.clamp(signed.ttl, 1, MAX_TTL).to_u64())
+    .Have(all)
+}
+
+/// A set without a usable signature is right only below a zone cut that is proven unsigned.
+/// `above`: look only at the parents of `name`, as for DS, which the parent zone holds.
+priv fn Validator.unsigned(v: Validator, name: [u8], above: bool, now: u64) -> Trust {
+    let total = name_labels(name)
+    for k in 1..(if above { total } else { total + 1 }) {
+        let state = v.state(name_tail(name, k), now)
+        if state == ZONE_UNKNOWN { return .Need { name: name_tail(name, k).to_vec(), rtype: TYPE_DS } }
+        if state == ZONE_UNSIGNED { return .Unsigned }
+    }
+    .Wrong
+}
+
+priv fn Validator.trust(mut v: Validator, asked: Asked, rrs: [Rr], sets: [RrSet], si: u64, now: u64, mut budget: u64) -> Trust needs { Tls } {
+    let set = sets[si]
+    let zone: Vec<u8> = []
+    for i in set.sigs {
+        let signer: Vec<u8> = []
+        if (try name_at(rrs[i].rdata, 18, true, mut signer)) is .Err(_) || !name_under(set.name, signer) { continue }
+        // DS belongs to the parent, so the zone itself cannot sign for it; this also keeps the
+        // questions for DS and DNSKEY from waiting for each other.
+        if set.rtype == TYPE_DS && signer.len() > 1 && signer == set.name { continue }
+        if asked.rtype == TYPE_DS && asked.name.len() > 1 && name_under(signer, asked.name) { continue }
+        zone = move signer
+        break
+    }
+    if zone.is_empty() { return v.unsigned(set.name, set.rtype == TYPE_DS, now) }
+    match v.keys_of(zone, asked, rrs, sets, now, mut budget) {
+        .Have(keys) => match v.verify(rrs, set, keys, zone, now, mut budget) {
+            .Some(signed) => .Secure(move signed),
+            .None => .Wrong,
+        },
+        .Unsigned => .Unsigned,
+        .Wrong => .Wrong,
+        .Need { name, rtype } => .Need { name, rtype },
+    }
+}
+
+priv fn proofs_of(all: [u64], signers: [Vec<u8>], zone: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..all.len() {
+        if signers[i].view_of().eq(zone) { out.push(all[i]) }
+    }
+    out
+}
+
+priv fn keep_set(set: RrSet, mut keep: Vec<u64>) {
+    keep.append_copy(set.at)
+    keep.append_copy(set.sigs)
+}
+
+priv fn supported_ds(ds: [u8]) -> bool {
+    ds.len() > 4 && (ds[2] == 8 || ds[2] == 13 || ds[2] == 14 || ds[2] == 15) && (ds[3] == 2 || ds[3] == 4)
+}
+
+/// Checks the answer `rrs` with response code `rcode` to the question for `rtype` at the lowercase
+/// `name`. `now` is Unix time in seconds; `budget` counts the signature checks that are left.
+pub fn Validator.check(mut v: Validator, name: [u8], rtype: u16, rcode: u8, rrs: [Rr], now: u64, mut budget: u64) -> Checked needs { Tls } {
+    // shortcut: a question for signatures themselves is passed on unchecked, check each covered set if a client needs AD there
+    if rtype == TYPE_RRSIG { return .Unsigned }
+    if rrs.len() > MAX_CHECKED_RECORDS { return .Wrong }
+    let asked = Asked { name: name.to_vec(), rtype }
+    let sets = rrsets(rrs)
+    let keep: Vec<u64> = []
+    let until = std.u64.MAX
+    let ttl = std.u32.MAX
+    let unsigned = false
+    // Wildcard answers: name, labels of the wildcard's parent, zone.
+    let wild: Vec<(Vec<u8>, u64, Vec<u8>)> = []
+    let cur: Vec<u8> = name.to_vec()
+    let found = false
+    for step in 0..MAX_CHAIN {
+        if step + 1 == MAX_CHAIN { return .Wrong }
+        let exact = sets.find_index { s => s.section == 1 && s.rtype == rtype && s.name == cur }
+        let si = match exact {
+            .Some(i) => i,
+            .None => {
+                let .Some(i) = sets.find_index { s => s.section == 1 && s.rtype == TYPE_CNAME && s.name == cur } else { break }
+                i
+            }
+        }
+        let via: Option<u64> = if sets[si].rtype != rtype && sets[si].sigs.is_empty() {
+            // A CNAME that the server made from a DNAME has no signature of its own.
+            sets.find_index { s => s.section == 1 && s.rtype == TYPE_DNAME && s.name.len() < cur.len() && name_under(cur, s.name) }
+        } else {
+            .None
+        }
+        let trusted = v.trust(asked, rrs, sets, via ?? si, now, mut budget)
+        match move trusted {
+            .Need { name, rtype } => return .Need { name, rtype }
+            .Wrong => return .Wrong
+            .Unsigned => unsigned = true
+            .Secure(signed) => {
+                keep_set(sets[via ?? si], mut keep)
+                if via is .Some(_) { keep_set(sets[si], mut keep) }
+                until = std.num.min(until, signed.until)
+                ttl = std.num.min(ttl, signed.ttl)
+                if signed.wildcard is .Some(labels) { wild.push((cur.clone(), labels, signed.zone.clone())) }
+            }
+        }
+        if sets[si].rtype == rtype {
+            found = true
+            break
+        }
+        if sets[si].at.len() != 1 { return .Wrong }
+        let target: Vec<u8> = []
+        if (try name_at(rrs[sets[si].at[0]].rdata, 0, true, mut target)) is .Err(_) { return .Wrong }
+        if via is .Some(di) {
+            // The made-up CNAME must be what the DNAME says: the name with its end replaced.
+            let dname = sets[di]
+            let to: Vec<u8> = []
+            if dname.at.len() != 1 || (try name_at(rrs[dname.at[0]].rdata, 0, true, mut to)) is .Err(_) { return .Wrong }
+            let expect: Vec<u8> = cur.view_of()[0..cur.len() - dname.name.len()].to_vec()
+            expect.push_bytes(to)
+            if expect != target { return .Wrong }
+        }
+        cur = move target
+    }
+    let delegation = false
+    if !found || !wild.is_empty() {
+        // The signed NSEC and NSEC3 records, and the zone that signed them.
+        let all: Vec<u64> = []
+        let signers: Vec<Vec<u8>> = []
+        for si in 0..sets.len() {
+            let t = sets[si].rtype
+            if sets[si].section != 2 || sets[si].sigs.is_empty() || !(t == TYPE_NSEC || t == TYPE_NSEC3 || (t == TYPE_SOA && !found)) { continue }
+            let trusted = v.trust(asked, rrs, sets, si, now, mut budget)
+            match move trusted {
+                .Need { name, rtype } => return .Need { name, rtype }
+                .Secure(signed) => {
+                    if t != TYPE_SOA {
+                        // A record that was itself made from a wildcard proves nothing.
+                        if signed.wildcard is .Some(_) { continue }
+                        for i in sets[si].at {
+                            all.push(i)
+                            signers.push(signed.zone.clone())
+                        }
+                    }
+                    keep_set(sets[si], mut keep)
+                    until = std.num.min(until, signed.until)
+                    ttl = std.num.min(ttl, signed.ttl)
+                }
+                _ => ()
+            }
+        }
+        // The proof for a name comes from the closest zone above it that signed one.
+        let zone: Vec<u8> = []
+        for z in signers {
+            if name_under(cur, z) && z.len() > zone.len() { zone = z.clone() }
+        }
+        let uses = proofs_of(all, signers, zone)
+        if !found {
+            if uses.is_empty() {
+                // Nothing signed says so: right only in an unsigned zone.
+                match v.unsigned(cur, rtype == TYPE_DS, now) {
+                    .Unsigned => unsigned = true
+                    .Need { name, rtype } => return .Need { name, rtype }
+                    _ => return .Wrong
+                }
+            } else {
+                let denial = if rcode == 3 { deny_name(rrs, uses, zone, cur) } else { deny_data(rrs, uses, zone, cur, rtype) }
+                if denial == .None { return .Wrong }
+                if denial == .Unsigned { unsigned = true }
+                delegation = denial == .Delegation
+            }
+        }
+        for w in wild {
+            let denial = deny_closer(rrs, proofs_of(all, signers, w.2), w.2, w.0, w.1)
+            if denial == .None { return .Wrong }
+            if denial == .Unsigned { unsigned = true }
+        }
+    }
+    let left = std.num.min(until.saturating_sub(now), ttl.to_u64())
+    if rtype == TYPE_DS && cur == asked.name {
+        let keep_for = std.num.clamp(left, 1, if unsigned { UNSIGNED_SECS } else { MAX_TTL.to_u64() })
+        v.learn_ds(name, rrs, sets, found, unsigned, delegation, now + keep_for)
+    }
+    if unsigned { .Unsigned } else { .Secure { ttl: std.num.min(left, MAX_TTL.to_u64()).to_u32(), keep } }
+}
+
+/// Keeps what a checked answer to a DS question says about the zone cut at `name`.
+priv fn Validator.learn_ds(mut v: Validator, name: [u8], rrs: [Rr], sets: [RrSet], found: bool, unsigned: bool, delegation: bool, until: u64) {
+    if unsigned {
+        v.set_state(name, ZONE_UNSIGNED, [], until)
+        return
+    }
+    if !found {
+        v.set_state(name, if delegation { ZONE_UNSIGNED } else { ZONE_NO_CUT }, [], until)
+        return
+    }
+    let ds: Vec<Vec<u8>> = []
+    for s in sets {
+        if s.section != 1 || s.rtype != TYPE_DS || !s.name.view_of().eq(name) { continue }
+        for i in s.at {
+            if supported_ds(rrs[i].rdata) { ds.push(rrs[i].rdata.clone()) }
+        }
+    }
+    // Only keys of kinds that cannot be checked: the zone counts as unsigned (RFC 4035 5.2).
+    let state = if ds.is_empty() { ZONE_UNSIGNED } else { ZONE_SIGNED }
+    v.set_state(name, state, move ds, until)
+}
+
+test "an answer over two zones is checked while the zone table is full" {
+    provide { std.sys.Host, Tls } {
+        let v = Validator.new()
+        let now: u64 = 1_800_000_000
+        v.set_state(b"\x03com\x00", ZONE_SIGNED, [[1, 2, 13, 2, 9]], now + 80_000)
+        for i in 0..61u64 { v.set_state([2, 's', (65 + i).to_u8(), 3, 'c', 'o', 'm', 0], ZONE_SIGNED, [[1, 2, 13, 2, 9]], now + 80_000) }
+        // www.aa.com is an alias of x.bb.com, and neither zone is signed.
+        let name: Vec<u8> = b"\x03www\x02aa\x03com\x00".to_vec()
+        let target: Vec<u8> = b"\x01x\x02bb\x03com\x00".to_vec()
+        let rrs = [Rr { section: 1, name: name.clone(), rtype: TYPE_CNAME, ttl: 300, rdata: target.clone() }, Rr { section: 1, name: target.clone(), rtype: TYPE_A, ttl: 300, rdata: [1, 2, 3, 4] }]
+        let budget: u64 = MAX_SIGNATURE_CHECKS
+        for _ in 0..4u64 {
+            match v.check(name, TYPE_A, 0, rrs, now, mut budget) {
+                .Need { name, .. } => v.set_state(name, ZONE_UNSIGNED, [], now + UNSIGNED_SECS)
+                .Unsigned => return
+                _ => break
+            }
+        }
+        assert false
+    }
+}

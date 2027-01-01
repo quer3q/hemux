@@ -1,0 +1,337 @@
+namespace web
+
+/// The answer of `GET /config`; its form is in src/dashboard/API.md.
+pub struct Cfg {
+    pub loaded: bool = false,
+    pub hash: str = "",
+    pub path: str = "",
+    pub toml: str = "",
+    pub keys: Vec<str> = [],
+    pub values: Vec<str> = [],
+    pub item_keys: Vec<str> = [],
+    pub items: Vec<str> = [],
+    pub names: Vec<str> = [],
+    pub addrs: Vec<str> = [],
+    /// In file order: the first that matches an address counts.
+    pub devices: Vec<Device> = [],
+}
+
+pub struct Device {
+    pub name: str,
+    pub from: Vec<str> = [],
+    pub block: Vec<str> = [],
+    pub allow: Vec<str> = [],
+    pub blocking: bool = true,
+    /// "true", "false", or empty: the network's setting.
+    pub aaaa: str = "",
+}
+
+pub fn copy(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { out.push(v[i].clone()) }
+    out
+}
+
+pub fn Device.dup(d: Device) -> Device {
+    Device { name: d.name.clone(), from: copy(d.from), block: copy(d.block), allow: copy(d.allow), blocking: d.blocking, aaaa: d.aaaa.clone() }
+}
+
+/// The `/edit` lines that write one device.
+pub fn device_ops(d: Device) -> str {
+    let lines = "name ${d.name}\n"
+    let n: u64 = 1
+    for i in 0..d.from.len() {
+        lines.push("from ${d.from[i]}\n")
+        n += 1
+    }
+    for i in 0..d.block.len() {
+        lines.push("block ${d.block[i]}\n")
+        n += 1
+    }
+    for i in 0..d.allow.len() {
+        lines.push("allow ${d.allow[i]}\n")
+        n += 1
+    }
+    lines.push("blocking ${d.blocking}\n")
+    n += 1
+    if d.aaaa != "" {
+        lines.push("filter_aaaa ${d.aaaa}\n")
+        n += 1
+    }
+    "device $n\n$lines"
+}
+
+/// What the client tables' device indexes depend on.
+pub fn device_list(c: Cfg) -> str {
+    let out = ""
+    for i in 0..c.devices.len() { out.push("${c.devices[i].name}\n${joined(c.devices[i].from)}\n") }
+    out
+}
+
+pub fn joined(v: Vec<str>) -> str {
+    let out = ""
+    for i in 0..v.len() {
+        if i > 0 { out.push(", ") }
+        out.push(v[i])
+    }
+    out
+}
+
+/// Whether the TOML string `v`, maybe with a comment after it, is `want`. Only the escapes a name
+/// can need are read; anything else counts as another name.
+priv fn toml_string_is(v: str, want: str) -> bool {
+    if v.len() < 2 { return false }
+    let q = v.byte(0)
+    if q != '"' && q != '\'' { return false }
+    let out = ""
+    let i: u64 = 1
+    while i < v.len() && v.byte(i) != q {
+        if q == '"' && v.byte(i) == '\\' && i + 1 < v.len() {
+            i += 1
+            if v.byte(i) != '"' && v.byte(i) != '\\' { return false }
+        }
+        out.push_byte(v.byte(i))
+        i += 1
+    }
+    if i >= v.len() { return false }
+    let rest = v[i + 1..v.len()].clone().trim()
+    out == want && (rest == "" || rest.starts_with("#"))
+}
+
+/// `text` with the name line of its `i`th `[[device]]`, now `old`, rewritten, so a rename keeps the
+/// device's place and the comments; `.None` when the file is not written that way.
+pub fn rename_toml(text: str, i: u64, old: str, name: str) -> Option<str> {
+    let seen: u64 = 0
+    let inside = false
+    let done = false
+    let out = ""
+    let lines = text.split("\n")
+    for k in 0..lines.len() {
+        let line = lines[k].clone()
+        let t = line.trim()
+        if t.starts_with("[") {
+            // Spaces in the header are allowed, as hemux reads it.
+            let header = t.replace(" ", "").replace("\t", "").starts_with("[[device]]")
+            inside = header && seen == i
+            if header { seen += 1 }
+        } else if inside && !done && t.starts_with("name") && t[4..t.len()].clone().trim().starts_with("=") {
+            let value = t[4..t.len()].clone().trim()
+            if !toml_string_is(value[1..value.len()].clone().trim(), old) { return .None }
+            line = "name = \"${name.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+            done = true
+        }
+        if k > 0 { out.push("\n") }
+        out.push(line)
+    }
+    if done { .Some(out) } else { .None }
+}
+
+pub fn Cfg.get(c: Cfg, key: str) -> str {
+    for i in 0..c.keys.len() {
+        if c.keys[i] == key { return c.values[i].clone() }
+    }
+    ""
+}
+
+pub fn Cfg.flag(c: Cfg, key: str) -> bool { c.get(key) == "true" }
+
+pub fn Cfg.list(c: Cfg, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..c.item_keys.len() {
+        if c.item_keys[i] == key { out.push(c.items[i].clone()) }
+    }
+    out
+}
+
+/// The first word and the rest of a line.
+priv fn word(line: str) -> (str, str) {
+    for i in 0..line.len() {
+        if line.byte(i) == ' ' { return (line[0..i].clone(), line[i + 1..line.len()].clone()) }
+    }
+    (line.clone(), "")
+}
+
+/// Also returns the `confirm <seconds> <url>` line when the answer starts with one.
+pub fn parse_config(body: str) -> (Cfg, u64, str) {
+    let c = Cfg { loaded: true }
+    let confirm: u64 = 0
+    let url = ""
+    let at: u64 = 0
+    while at < body.len() {
+        let end = at
+        while end < body.len() && body.byte(end) != '\n' { end += 1 }
+        let line = body[at..end].clone()
+        at = end + 1
+        if line == "toml" {
+            if at < body.len() { c.toml = body[at..body.len()].clone() }
+            break
+        }
+        let (op, rest) = word(line)
+        let (k, v) = word(rest)
+        if op == "hash" { c.hash = rest.clone() }
+        if op == "path" { c.path = rest.clone() }
+        if op == "confirm" {
+            confirm = std.num.parse_u64(k) catch { _ => 0 }
+            url = v.clone()
+        }
+        if op == "set" {
+            c.keys.push(k.clone())
+            c.values.push(v.clone())
+        }
+        if op == "item" {
+            c.item_keys.push(k.clone())
+            c.items.push(v.clone())
+        }
+        if op == "device" { c.devices.push(Device { name: rest.clone() }) }
+        if c.devices.len() > 0 {
+            let d = c.devices.len() - 1
+            if op == "from" { c.devices[d].from.push(rest.clone()) }
+            if op == "block" { c.devices[d].block.push(rest.clone()) }
+            if op == "allow" { c.devices[d].allow.push(rest.clone()) }
+            if op == "blocking" { c.devices[d].blocking = rest == "true" }
+            if op == "filter_aaaa" { c.devices[d].aaaa = rest.clone() }
+        }
+        if op == "override" {
+            c.names.push(k.clone())
+            c.addrs.push(v.clone())
+        }
+    }
+    (move c, confirm, url)
+}
+
+/// The `/edit` line that writes a whole list again.
+pub fn list_edit(key: str, items: Vec<str>) -> str {
+    let out = "list $key ${items.len()}\n"
+    for i in items { out.push("$i\n") }
+    out
+}
+
+/// What the rules say now about a name that the lists did (`seen`) or did not block.
+pub fn blocked_now(c: Cfg, name: str, seen: bool) -> bool {
+    for r in c.list("lists.allow") {
+        if under(name, bare(r)) { return false }
+    }
+    for r in c.list("lists.block") {
+        if under(name, bare(r)) { return true }
+    }
+    seen
+}
+
+pub struct RuleChange {
+    /// The rules of the side that gets the name, and of the other one.
+    pub mine: Vec<str>,
+    pub other: Vec<str>,
+    pub added: bool,
+    pub dropped: bool,
+}
+
+/// How to make `name` blocked or allowed. It drops only the rule of the name itself from the other
+/// list, except that an allow rule above the name would win over a new block.
+pub fn rule_change(mine: Vec<str>, others: Vec<str>, name: str, block: bool, seen: bool) -> RuleChange {
+    let keep: Vec<str> = []
+    let dropped = false
+    for i in 0..others.len() {
+        let r = others[i].clone()
+        if bare(r) == name || (block && under(name, bare(r))) { dropped = true } else { keep.push(r) }
+    }
+    let add = copy(mine)
+    let covered = false
+    for i in 0..add.len() {
+        if under(name, bare(add[i])) { covered = true }
+    }
+    let still = false
+    if !block {
+        for i in 0..keep.len() {
+            if under(name, bare(keep[i])) { still = true }
+        }
+    }
+    let need = if block { !covered } else { !covered && (still || seen || !dropped) }
+    if need { add.push(name.clone()) }
+    RuleChange { mine: move add, other: move keep, added: need, dropped }
+}
+
+/// The edit of the network's lists for `rule_change`.
+pub fn rule_edit(c: Cfg, name: str, block: bool, seen: bool) -> str {
+    let other = if block { "lists.allow" } else { "lists.block" }
+    let mine = if block { "lists.block" } else { "lists.allow" }
+    let r = rule_change(c.list(mine), c.list(other), name, block, seen)
+    let out = ""
+    if r.dropped { out.push(list_edit(other, copy(r.other))) }
+    if r.added { out.push(list_edit(mine, copy(r.mine))) }
+    out
+}
+
+pub fn is_ipv4(v: str) -> bool {
+    let p = v.split(".")
+    if p.len() != 4 { return false }
+    for x in p {
+        if x.len() == 0 || x.len() > 3 { return false }
+        let n = std.num.parse_u64(x) catch { _ => return false }
+        if n > 255 { return false }
+    }
+    true
+}
+
+pub fn is_ip(v: str) -> bool {
+    if !v.contains(":") { return is_ipv4(v) }
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.') { return false }
+    }
+    true
+}
+
+/// `ip:port`, an IPv6 address in brackets.
+pub fn is_addr(v: str) -> bool {
+    if v.len() == 0 { return false }
+    let at = v.len() - 1
+    while at > 0 && v.byte(at) != ':' { at -= 1 }
+    if at == 0 || at + 1 >= v.len() { return false }
+    let port = std.num.parse_u64(v[at + 1..v.len()].clone()) catch { _ => return false }
+    let host = v[0..at].clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() } else if host.contains(":") { return false }
+    port > 0 && port < 65_536 && is_ip(host)
+}
+
+priv fn name_chars(v: str, stars: bool) -> bool {
+    if v.len() == 0 || v.starts_with(".") || v.ends_with(".") || v.starts_with("-") || v.ends_with("-") || v.contains("..") { return false }
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || (stars && c == '*')) { return false }
+    }
+    true
+}
+
+pub fn is_name(v: str) -> bool { name_chars(v, false) }
+
+/// A block or allow entry: `||name^` and `*` as the lists take them.
+pub fn is_rule(v: str) -> bool { name_chars(bare(v), true) }
+
+/// Why the value of setting `key` cannot be, or empty.
+pub fn check_setting(key: str, v: str) -> str {
+    let range: (u64, u64) = match key {
+        "upstream.timeout_ms" => (100, 60_000),
+        "upstream.hedge_ms" => (0, 60_000),
+        "server.rate_limit" => (0, 10_000_000),
+        "cache.prefetch" => (0, 10_000),
+        "blocking.refresh_hours" => (1, 8760),
+        "cache.max_entries" => (0, 100_000),
+        "cache.min_ttl" => (0, 86_400),
+        "dashboard.log_size" => (0, 10_000),
+        _ => (0, 0),
+    }
+    let (lo, hi) = range
+    if hi > 0 {
+        // Not a number reads as one past the top.
+        let n = std.num.parse_u64(v) catch { _ => hi + 1 }
+        if n >= lo && n <= hi { return "" }
+        return "A whole number from ${n0(lo)} to ${n0(hi)}"
+    }
+    if key == "server.bind_addr" && !is_addr(v) { return "An address looks like 127.0.0.1:5353" }
+    if key == "dashboard.bind_addr" && !is_addr(v) { return "An address looks like 192.168.99.1:8054" }
+    if key == "server.data_dir" && !v.starts_with("/") { return "A folder starts with /" }
+    if key == "server.dns64" && v != "" && !(v.ends_with("::/96") && is_ip(v[0..v.len() - 3].clone())) { return "A prefix looks like 64:ff9b::/96" }
+    if key == "dashboard.password" && v.len() < 8 { return "At least 8 characters" }
+    if v.contains("\n") { return "One line only" }
+    ""
+}

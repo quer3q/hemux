@@ -1,0 +1,142 @@
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # name: the artifact; os and arch: as scripts/toolchain.sh calls them; test: the runner can run the unit tests.
+        # libs: the folders of ~/.cache/hemux that hold AWS-LC and ngtcp2.
+        include:
+          # Linux is built in Docker, the others on the machine itself.
+          - { name: hemux-linux-aarch64, runner: ubuntu-24.04-arm, os: linux, arch: arm64, pack: tar.gz, test: true, libs: "~/.cache/hemux/sysroot-aws-lc-*\n~/.cache/hemux/native-aws-lc-*" }
+          - { name: hemux-linux-x86_64, runner: ubuntu-24.04, os: linux, arch: amd64, pack: tar.gz, test: true, libs: "~/.cache/hemux/sysroot-aws-lc-*\n~/.cache/hemux/native-aws-lc-*" }
+          - { name: hemux-macos-aarch64, runner: macos-15, os: macos, arch: arm64, pack: tar.gz, test: true, libs: "~/.cache/hemux/macos-arm64-aws-lc-*" }
+          # Blood has no compiler for Intel Macs: built on arm64 and run there under Rosetta.
+          - { name: hemux-macos-x86_64, runner: macos-15, os: macos, arch: amd64, pack: tar.gz, test: false, libs: "~/.cache/hemux/macos-amd64-aws-lc-*" }
+          - { name: hemux-windows-x86_64, runner: windows-2025, os: windows, arch: amd64, pack: zip, exe: .exe, test: true, libs: "~/.cache/hemux/windows-amd64-aws-lc-*" }
+    defaults:
+      run:
+        shell: bash
+    env:
+      HEMUX_NATIVE: ${{ matrix.os != 'linux' && '1' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tools
+        if: matrix.os != 'linux'
+        run: |
+          # Apple's clang cannot build WebAssembly: the page is built with Homebrew's.
+          [ ${{ matrix.os }} != macos ] || echo "HEMUX_LLVM=$(brew --prefix llvm@18)/bin" >>"$GITHUB_ENV"
+          clang --version
+          cmake --version
+      - name: AWS-LC and ngtcp2 from an earlier run
+        id: libs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.libs }}
+          key: libs-${{ matrix.name }}-${{ hashFiles('scripts/toolchain.sh', 'scripts/native.sh', 'scripts/ngtcp2_ossl.c') }}
+      - name: Build
+        run: |
+          mkdir -p dist/${{ matrix.name }}
+          sh scripts/build.sh dist/${{ matrix.name }}/hemux${{ matrix.exe }} ${{ matrix.arch }}
+          cp LICENSE hemux.example.toml dist/${{ matrix.name }}/
+      - name: AWS-LC and ngtcp2 are built
+        id: built
+        if: always() && steps.libs.outputs.cache-hit != 'true'
+        env:
+          LIBS: ${{ matrix.libs }}
+        run: |
+          # shellcheck disable=SC2086 # split into folders and expand the globs
+          for d in ${LIBS//\~/$HOME}; do test -f $d/.done; done
+      - if: always() && steps.built.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.libs }}
+          key: ${{ steps.libs.outputs.cache-primary-key }}
+      - name: Unit tests
+        if: matrix.test
+        run: sh scripts/check.sh
+      - name: End-to-end tests
+        if: matrix.os == 'linux'
+        run: sh scripts/e2e.sh -b dist/${{ matrix.name }}/hemux
+      - name: Only system libraries
+        run: |
+          cd dist/${{ matrix.name }}
+          if [ ${{ matrix.os }} = macos ]; then
+            file hemux
+            otool -l hemux | grep -A4 LC_BUILD_VERSION
+            otool -L hemux
+            ! otool -L hemux | tail -n +2 | grep -v -e /usr/lib/ -e /System/Library/
+          elif [ ${{ matrix.os }} = linux ]; then
+            # Static: no loader and no shared library.
+            file hemux
+            file hemux | grep -E 'statically linked|static-pie linked'
+          else
+            # Blood links the C runtime as DLLs: vcruntime140.dll is the one that is not part of Windows.
+            llvm-readobj --coff-imports hemux.exe | grep Name: | sort -u
+            ! llvm-readobj --coff-imports hemux.exe | grep Name: | grep -v -i -e 'api-ms-win-' -e vcruntime140.dll -e ws2_32 -e crypt32 -e kernel32 -e bcrypt -e advapi32
+          fi
+      - name: Smoke test
+        run: python3 test/smoke.py dist/${{ matrix.name }}/hemux${{ matrix.exe }}
+      - name: Docker image
+        if: matrix.os == 'linux'
+        run: |
+          mkdir -p image/${{ matrix.arch }}
+          cp dist/${{ matrix.name }}/hemux image/${{ matrix.arch }}/
+          docker build -t hemux -f Dockerfile image
+          python3 test/smoke.py docker hemux
+      - name: Pack
+        run: |
+          cd dist
+          if [ ${{ matrix.pack }} = zip ]; then 7z a -tzip ${{ matrix.name }}.zip ${{ matrix.name }}; else tar czf ${{ matrix.name }}.tar.gz ${{ matrix.name }}; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}.${{ matrix.pack }}
+          if-no-files-found: error
+  # A tag push makes a draft; the owner writes its notes and publishes it.
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: The tag is a date
+        run: |
+          # YY.M.D without leading zeros, then -1, -2, ... for more releases on that day.
+          pattern='^[0-9]{2}\.([1-9]|1[0-2])\.([1-9]|[12][0-9]|3[01])(-[1-9][0-9]*)?$'
+          [[ $TAG =~ $pattern ]] || { echo "not a release tag: $TAG"; exit 1; }
+          IFS=.- read -r y m d _ <<<"$TAG"
+          date -d "20$y-$m-$d" >/dev/null
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Every archive, and their checksums
+        run: |
+          cd dist
+          diff <(for f in linux-aarch64.tar.gz linux-x86_64.tar.gz macos-aarch64.tar.gz macos-x86_64.tar.gz windows-x86_64.zip; do
+            echo "hemux-$f"; done) <(printf '%s\n' * | LC_ALL=C sort)
+          sha256sum -- * >../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # GitHub takes a second draft for the same tag without a word, so look first. The list has the drafts too.
+          tags=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
+          if grep -qxF "$TAG" <<<"$tags"; then echo "a release $TAG exists already"; exit 1; fi
+          gh release create "$TAG" dist/* --draft --verify-tag --title "$TAG" --notes ""

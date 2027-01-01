@@ -1,0 +1,228 @@
+namespace hemux
+
+/// The close reasons of a certificate refused for its dates; `clock_line` is for these.
+pub const NOT_VALID_YET: str = "certificate not valid yet"
+pub const EXPIRED: str = "certificate expired"
+
+priv const MAX_UNSENT: u64 = 1_048_576
+
+/// The settings shared by every stream and the CA certificates they needed so far. Made once and kept until exit.
+@repr(transparent)
+@derive(Copy)
+pub struct TlsContext { priv raw: u64 }
+
+@repr(transparent)
+@derive(Copy)
+pub struct TlsHandle { priv raw: u64 }
+
+extern service Tls {
+    fn ctx() -> Option<TlsContext> = "hx_ctx"
+    fn open(c: TlsContext, name: [u8], is_ip: i32, alpn: [u8]) -> Option<TlsHandle> = "hx_new"
+    fn feed(x: TlsHandle, p: [u8]) -> i32 = "hx_feed"
+    fn drain(x: TlsHandle, mut p: [u8]) -> i32 = "hx_drain"
+    fn handshake(x: TlsHandle) -> i32 = "hx_handshake"
+    fn read(x: TlsHandle, mut p: [u8]) -> i32 = "hx_read"
+    fn write(x: TlsHandle, p: [u8]) -> i32 = "hx_write"
+    fn alpn(x: TlsHandle, mut p: [u8]) -> i32 = "hx_alpn"
+    fn reason(x: TlsHandle) -> i32 = "hx_reason"
+    fn free(x: TlsHandle) = "hx_free"
+    /// DNSSEC signature check for algorithms 8, 13, 14 and 15, with the key as in DNSKEY and the
+    /// signature as in RRSIG. 1: valid, 0: not valid, -1: another algorithm.
+    fn verify(alg: i32, key: [u8], data: [u8], sig: [u8]) -> i32 = "hx_verify"
+    /// HPKE in base mode with X25519, HKDF-SHA256 and AES-128-GCM: seals `pt` for the public key `pk`.
+    /// `out` gets the encapsulated key (32 bytes) and the ciphertext (16 bytes longer than `pt`),
+    /// `secret` the value exported for `label`. The length of what is in `out`, 0 when it failed.
+    fn hpke_seal(pk: [u8], info: [u8], aad: [u8], pt: [u8], label: [u8], mut secret: [u8], mut out: [u8]) -> i32 = "hx_hpke_seal"
+}
+
+@derive(Copy, Eq)
+pub enum TlsState { Connecting, Up, Closed }
+
+/// A TLS client connection and its non-blocking socket. No call waits.
+pub linear struct TlsStream {
+    priv fd: std.os.Fd,
+    priv hx: TlsHandle,
+    priv state: TlsState,
+    priv why: str,
+    /// TLS records the socket has not taken yet.
+    priv out: std.bytes.Bytes,
+    priv rx: std.bytes.Bytes,
+    priv connected: bool,
+    /// What the poller watches: 0 nothing, 1 readable, 2 writable too.
+    priv watched: u8,
+}
+
+/// Starts the TCP connection and the handshake. `host` is the name or IP address the certificate
+/// must be valid for; `alpn` lists the protocols in order of preference.
+pub fn TlsStream.start(ctx: TlsContext, addr: std.sys.SocketAddr, host: str, alpn: Vec<str>) -> TlsStream needs { Tls, std.sys.Net } fails { std.sys.IoError } {
+    let wire = std.bytes.Bytes.new()
+    for p in alpn {
+        wire.push_byte((p.len() & 255).to_u8())
+        wire.push_str(p)
+    }
+    let is_ip = (try std.sys.SocketAddr.parse_ip(host, 0)) is .Ok(_)
+    let .Some(hx) = Tls.open(ctx, std.bytes.of_str(host), if is_ip { 1 } else { 0 }, wire) else { fail std.sys.io(.Invalid, host) }
+    let started = try std.sys.Net.connect_start(addr)
+    let fd = match move started {
+        .Ok(.Connected { fd }) => move fd,
+        .Ok(.InProgress { fd }) => move fd,
+        .Err(e) => {
+            Tls.free(hx)
+            fail e
+        }
+    }
+    let t = TlsStream { fd: move fd, hx, state: .Connecting, why: "", out: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new(), connected: false, watched: 0 }
+    t.advance()
+    t
+}
+
+priv fn TlsStream.shut(mut t: TlsStream, why: str) {
+    if t.state is .Closed { return }
+    t.state = .Closed
+    t.why = why.clone()
+}
+
+/// Takes the records the TLS library wants sent.
+priv fn TlsStream.collect(mut t: TlsStream) needs { Tls } {
+    let buf = [0u8; 4096]
+    loop {
+        let n = Tls.drain(t.hx, mut buf).to_u64()
+        t.out.push_bytes(buf[..n])
+        if n < 4096 { return }
+    }
+}
+
+priv fn TlsStream.advance(mut t: TlsStream) needs { Tls } {
+    if !(t.state is .Connecting) { return }
+    let r = Tls.handshake(t.hx)
+    if r == 1 { t.state = .Up }
+    if r < 0 {
+        t.shut(match Tls.reason(t.hx) {
+            1 => NOT_VALID_YET,
+            2 => EXPIRED,
+            3 => "certificate is for another name",
+            4 => "certificate not trusted",
+            _ => "TLS handshake failed",
+        })
+    }
+    t.collect()
+}
+
+priv fn TlsStream.io_failed(mut t: TlsStream, kind: std.sys.IoKind) {
+    if kind is .WouldBlock || kind.is_interrupted() { return }
+    // What macOS and Windows say in place of WouldBlock while the TCP connection is not up yet.
+    if !t.connected && kind is .Other { code } && code == std.os.ENOTCONN { return }
+    t.shut(if t.connected { kind.message() } else { "cannot connect: ${kind.message()}" })
+}
+
+/// Reads what the socket has. Call `read` until it returns 0 after it.
+pub fn TlsStream.receive(mut t: TlsStream) needs { Tls, std.sys.Net } {
+    if t.state is .Closed { return }
+    t.rx.clear()
+    let n = std.sys.Net.recv_upto(t.fd, mut t.rx, 16_384) catch {
+        std.sys.IoError { kind, .. } => {
+            t.io_failed(kind)
+            return
+        }
+    }
+    if n == 0 {
+        t.shut(if t.state is .Up { "closed by the server" } else { "closed during the TLS handshake" })
+        return
+    }
+    if Tls.feed(t.hx, t.rx) != 0 {
+        t.shut("out of memory")
+        return
+    }
+    t.advance()
+}
+
+/// Sends what the socket takes now; the rest stays for the next call.
+pub fn TlsStream.flush(mut t: TlsStream) needs { Tls, std.sys.Net } {
+    while !t.out.is_empty() && !(t.state is .Closed) {
+        // While the TCP connection is not up yet this says WouldBlock, and the cause if it failed.
+        let n = std.sys.Net.send_from(t.fd, t.out, 0) catch {
+            std.sys.IoError { kind, .. } => {
+                t.io_failed(kind)
+                return
+            }
+        }
+        if n == 0 { return }
+        if !t.connected {
+            t.connected = true
+            // Sets TCP_NODELAY: small HTTP/2 frames must not wait for an ACK.
+            let _ = try std.sys.Net.connect_finish(t.fd)
+        }
+        t.out.consume(n)
+    }
+}
+
+/// Decrypted bytes into `buf`: how many, 0 when there are none now.
+pub fn TlsStream.read(mut t: TlsStream, mut buf: [u8]) -> u64 needs { Tls } {
+    if !(t.state is .Up) { return 0 }
+    let n = Tls.read(t.hx, mut buf)
+    if n > 0 { return n.to_u64() }
+    if n < 0 { t.shut(if n == -1 { "closed by the server" } else { "TLS error" }) }
+    t.collect()
+    0
+}
+
+/// Queues `bytes` for `flush`. False when the stream is not up or 1 MB already waits for the socket.
+pub fn TlsStream.write(mut t: TlsStream, bytes: [u8]) -> bool needs { Tls } {
+    if !(t.state is .Up) || t.out.len() > MAX_UNSENT { return false }
+    if bytes.len() > 0 && Tls.write(t.hx, bytes) <= 0 {
+        t.shut("TLS error")
+        return false
+    }
+    t.collect()
+    true
+}
+
+pub fn TlsStream.state(t: TlsStream) -> TlsState { t.state }
+
+/// Why the stream closed; empty while it is not closed.
+pub fn TlsStream.why(t: TlsStream) -> str { t.why.clone() }
+
+/// The protocol the server chose, empty when it chose none.
+pub fn TlsStream.alpn(t: TlsStream) -> str needs { Tls } {
+    let buf = [0u8; 32]
+    let n = Tls.alpn(t.hx, mut buf).to_u64()
+    std.text.from_utf8_slice(buf[..n]) catch { _ => "" }
+}
+
+pub fn TlsStream.fd(t: TlsStream) -> std.os.BorrowedFd { t.fd.borrow() }
+
+/// Whether the event loop must watch for a writable socket: bytes wait, or the TCP connection is not up yet.
+pub fn TlsStream.wants_write(t: TlsStream) -> bool { !t.out.is_empty() && !(t.state is .Closed) }
+
+/// Keeps the poller in step with the stream: call it after the other calls. Events come with `token`;
+/// on readable, hangup or error call `receive`, on writable `flush`. A closed stream is no longer watched.
+pub fn TlsStream.register(mut t: TlsStream, mut p: std.sys.Poller, token: u64) needs { std.sys.Poll } {
+    let want: u8 = if t.state is .Closed { 0 } else if t.wants_write() { 2 } else { 1 }
+    if want == t.watched { return }
+    let interest = if want == 2 { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let tok = std.sys.Token { raw: token }
+    let done = if want == 0 {
+        try std.sys.Poll.deregister_fd(mut p, t.fd.borrow())
+    } else if t.watched == 0 {
+        try std.sys.Poll.register_fd(mut p, t.fd.borrow(), tok, interest)
+    } else {
+        try std.sys.Poll.modify_fd(mut p, t.fd.borrow(), tok, interest)
+    }
+    t.watched = want
+    if done is .Err(_) { t.shut("cannot watch the socket") }
+}
+
+/// Frees the TLS state and closes the socket, which also takes it out of the poller.
+pub fn TlsStream.close(move t: TlsStream) needs { Tls, std.sys.Net } {
+    let TlsStream { fd, hx, .. } = move t
+    Tls.free(hx)
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Whether a close reason is a certificate refused for its dates, which a wrong system clock also causes.
+pub fn date_refusal(why: str) -> bool { why == NOT_VALID_YET || why == EXPIRED }
+
+/// The log line for a refusal that a wrong clock can cause, with the system time in UTC.
+pub fn clock_line(upstream: str, reason: str, wall: std.time.Timestamp) -> str {
+    "upstream $upstream: $reason; system clock says ${std.time.format_civil(std.time.utc(wall), "%F %H:%M")} UTC, is it right?"
+}

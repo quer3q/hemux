@@ -1,0 +1,78 @@
+namespace hemux
+
+/// The TTL of a made-up AAAA record when the empty AAAA answer has no SOA (RFC 6147 5.1.7).
+priv const DNS64_MAX_TTL: u32 = 600
+
+/// Whether the answer section of `resp` has a record of type `rtype`.
+pub fn has_answer(resp: [u8], rtype: u16) -> bool {
+    let rrs = parse_records(resp) catch { _ => return false }
+    rrs.any { r => r.section == 1 && r.rtype == rtype }
+}
+
+/// The AAAA answer made from the A answer `a` (RFC 6147 5.1.6): every address behind the 96 bits
+/// of `prefix`, CNAMEs kept, signatures left out. `empty` is the AAAA answer without records,
+/// `question` its name, type and class. False when `a` has no address.
+pub fn dns64_answer(prefix: [u8], question: [u8], empty: [u8], a: [u8], dnssec_ok: bool, mut out: std.bytes.Bytes) -> bool {
+    if a.len() < 12 || (a[3] & 0x0F) != 0 || prefix.len() != 12 { return false }
+    let rrs = parse_records(a) catch { _ => return false }
+    let copy = std.bytes.Bytes.from_vec(empty.to_vec())
+    let limit = match (try scan(mut copy, 0)) {
+        .Ok(found) => found.soa ?? DNS64_MAX_TTL,
+        .Err(_) => DNS64_MAX_TTL,
+    }
+    let made: Vec<Rr> = []
+    let addresses: u64 = 0
+    for r in rrs {
+        if r.section != 1 { continue }
+        if r.rtype == TYPE_CNAME { made.push(r.clone()) }
+        if r.rtype != TYPE_A || r.rdata.len() != 4 { continue }
+        let rdata: Vec<u8> = prefix.to_vec()
+        rdata.push_bytes(r.rdata)
+        made.push(Rr { section: 1, name: r.name.clone(), rtype: TYPE_AAAA, ttl: std.num.min(r.ttl, limit), rdata: move rdata })
+        addresses += 1
+    }
+    if addresses == 0 { return false }
+    // AD is cleared: nobody signed these records.
+    build_response(rd16(a, 2) & 0xFFDF, question, made, dnssec_ok, mut out)
+    true
+}
+
+/// For the reverse name of an address inside `prefix`: the reverse name of the IPv4 address in it.
+pub fn dns64_reverse(prefix: [u8], name: [u8]) -> Option<Vec<u8>> {
+    if prefix.len() != 12 || name.len() != 74 || !name[64..].eq(b"\x03ip6\x04arpa\x00") { return .None }
+    // Nibble i of the address is label 31 - i.
+    let nibbles = [0u8; 32]
+    for i in 0..32u64 {
+        let c = name[2 * (31 - i) + 1]
+        if name[2 * (31 - i)] != 1 { return .None }
+        nibbles[i] = std.enc.hex_nibble(c)?
+    }
+    for i in 0..12u64 {
+        if ((nibbles[2 * i] << 4) | nibbles[2 * i + 1]) != prefix[i] { return .None }
+    }
+    let out: Vec<u8> = []
+    for i in 0..4u64 {
+        let byte = ((nibbles[30 - 2 * i] << 4) | nibbles[31 - 2 * i]).to_u64()
+        let text = "$byte"
+        out.push(text.len().to_u8())
+        out.push_bytes(std.bytes.of_str(text))
+    }
+    out.push_bytes(b"\x07in-addr\x04arpa\x00")
+    .Some(out)
+}
+
+/// The answer to the reverse question `q` from the answer `resp` to the IPv4 reverse name `target`:
+/// a CNAME to that name, then its records (RFC 6147 5.3.1).
+pub fn alias_reply(resp: [u8], q: Query, target: [u8], ttl: u32, max: u64, mut out: std.bytes.Bytes) {
+    let rrs = parse_records(resp) catch { _ => {
+        local_reply(q, RCODE_SERVFAIL, 0, b"", mut out)
+        return
+    } }
+    let made: Vec<Rr> = [Rr { section: 1, name: q.name().to_vec(), rtype: TYPE_CNAME, ttl: DNS64_MAX_TTL, rdata: target.to_vec() }]
+    for r in rrs {
+        if r.section == 1 { made.push(r.clone()) }
+    }
+    let built = std.bytes.Bytes.new()
+    build_response(rd16(resp, 2) & 0xFFDF, q.key.view_of()[0..q.key.len() - 1], made, q.dnssec_ok, mut built)
+    reply(built, q, ttl, max, mut out)
+}

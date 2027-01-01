@@ -1,0 +1,224 @@
+namespace hemux
+
+priv const MAX_NSEC3_ITERATIONS: u64 = 100
+
+/// What signed NSEC or NSEC3 records say about a name or a type that is not there.
+@derive(Copy, Eq)
+pub enum Denial {
+    /// No proof.
+    None,
+    Proven,
+    /// The type is not there and the name is a delegation: NS without SOA.
+    Delegation,
+    /// The records leave room for unsigned names: NSEC3 opt-out, or more iterations than are checked.
+    Unsigned,
+}
+
+/// Whether type `t` is set in the type bitmap of an NSEC or NSEC3 record.
+pub fn has_type(bitmap: [u8], t: u16) -> bool {
+    let i: u64 = 0
+    while i + 2 <= bitmap.len() {
+        let len = bitmap[i + 1].to_u64()
+        if i + 2 + len > bitmap.len() { return false }
+        let byte = ((t & 0xFF) >> 3).to_u64()
+        if bitmap[i] == (t >> 8).to_u8() {
+            return byte < len && (bitmap[i + 2 + byte] & (0x80 >> (t & 7).to_u8())) != 0
+        }
+        i += 2 + len
+    }
+    false
+}
+
+priv struct Nsec {
+    owner: Vec<u8>,
+    next: Vec<u8>,
+    types: Vec<u8>,
+}
+
+priv fn nsecs(rrs: [Rr], uses: [u64]) -> Vec<Nsec> {
+    let list: Vec<Nsec> = []
+    for i in uses {
+        if rrs[i].rtype != TYPE_NSEC { continue }
+        let next: Vec<u8> = []
+        let .Ok(end) = try name_at(rrs[i].rdata, 0, true, mut next) else { continue }
+        list.push(Nsec { owner: rrs[i].name.clone(), next: move next, types: rrs[i].rdata.view_of()[end..].to_vec() })
+    }
+    list
+}
+
+/// Whether `n` lies between the owner and the next name of an NSEC record; the last one of a zone wraps.
+priv fn covers(e: Nsec, n: [u8]) -> bool {
+    name_cmp(e.owner, n) is .Less && (name_cmp(n, e.next) is .Less || !(name_cmp(e.next, e.owner) is .Greater))
+}
+
+/// At a zone cut seen from the parent, or at a DNAME, the bitmap says nothing about names below.
+priv fn blind_below(owner_len: u64, covered: bool, types: [u8], n: [u8]) -> bool {
+    covered && owner_len < n.len() && ((has_type(types, TYPE_NS) && !has_type(types, TYPE_SOA)) || has_type(types, TYPE_DNAME))
+}
+
+/// A record at the name itself: is type `t` missing there?
+priv fn at_name(types: [u8], n: [u8], t: u16) -> Denial {
+    if has_type(types, t) || has_type(types, TYPE_CNAME) { return .None }
+    let cut = has_type(types, TYPE_NS) && !has_type(types, TYPE_SOA)
+    // The parent's record at a cut speaks only for DS, and the child's own never does.
+    if cut && t != TYPE_DS { return .None }
+    if t == TYPE_DS && has_type(types, TYPE_SOA) && n.len() > 1 { return .None }
+    if cut { .Delegation } else { .Proven }
+}
+
+priv fn wildcard_of(n: [u8], labels: u64) -> Vec<u8> {
+    let w: Vec<u8> = [1, '*']
+    w.push_bytes(name_tail(n, labels))
+    w
+}
+
+/// The NSEC record that shows `n` does not exist, with the labels of its closest existing parent.
+priv fn nsec_gap(list: [Nsec], n: [u8]) -> Option<(u64, u64)> {
+    for i in 0..list.len() {
+        let e = list[i]
+        if !covers(e, n) || blind_below(e.owner.len(), name_under(n, e.owner), e.types, n) { continue }
+        return .Some((i, std.num.max(common_labels(n, e.owner), common_labels(n, e.next))))
+    }
+    .None
+}
+
+priv fn nsec_data(list: [Nsec], n: [u8], t: u16) -> Denial {
+    for e in list {
+        if e.owner.view_of().eq(n) { return at_name(e.types, n, t) }
+    }
+    let .Some((i, ce)) = nsec_gap(list, n) else { return .None }
+    // A name with nothing but names below it.
+    if list[i].next.len() > n.len() && name_under(list[i].next, n) { return .Proven }
+    let wild = wildcard_of(n, ce)
+    for w in list {
+        if w.owner == wild && !has_type(w.types, t) && !has_type(w.types, TYPE_CNAME) { return .Proven }
+    }
+    .None
+}
+
+priv fn nsec_name(list: [Nsec], n: [u8]) -> Denial {
+    let .Some((i, ce)) = nsec_gap(list, n) else { return .None }
+    if name_under(list[i].next, n) { return .None }
+    let wild = wildcard_of(n, ce)
+    if (list.any { w => covers(w, wild) }) { .Proven } else { .None }
+}
+
+priv struct Nsec3 {
+    hash: Vec<u8>,
+    next: Vec<u8>,
+    optout: bool,
+    types: Vec<u8>,
+}
+
+/// The NSEC3 records of `zone` among `uses` that share the parameters of the first one.
+priv struct Nsec3Set {
+    list: Vec<Nsec3>,
+    salt: Vec<u8>,
+    iterations: u64,
+}
+
+priv fn nsec3s(rrs: [Rr], uses: [u64], zone: [u8]) -> Nsec3Set {
+    let set = Nsec3Set { list: [], salt: [], iterations: 0 }
+    for i in uses {
+        let rd = rrs[i].rdata.view_of()
+        let name = rrs[i].name.view_of()
+        if rrs[i].rtype != TYPE_NSEC3 || rd.len() < 6 || rd[0] != 1 || name.len() != 33 + zone.len() || !name[33..].eq(zone) { continue }
+        let .Some(hash) = nsec3_owner_hash(name) else { continue }
+        let salt_end = 5 + rd[4].to_u64()
+        if salt_end >= rd.len() { continue }
+        let next_end = salt_end + 1 + rd[salt_end].to_u64()
+        if next_end > rd.len() { continue }
+        let iterations = rd16(rd, 2).to_u64()
+        if set.list.is_empty() {
+            set.salt = rd[5..salt_end].to_vec()
+            set.iterations = iterations
+        } else if iterations != set.iterations || !rd[5..salt_end].eq(set.salt) {
+            continue
+        }
+        set.list.push(Nsec3 { hash: move hash, next: rd[salt_end + 1..next_end].to_vec(), optout: (rd[1] & 1) != 0, types: rd[next_end..].to_vec() })
+    }
+    set
+}
+
+priv fn Nsec3Set.hash(s: Nsec3Set, n: [u8]) -> [u8; 20] { nsec3_hash(n, s.salt, s.iterations) }
+
+priv fn Nsec3Set.matching(s: Nsec3Set, n: [u8]) -> Option<u64> {
+    let h = s.hash(n)
+    s.list.find_index { e => std.bytes.eq(e.hash, h) }
+}
+
+priv fn Nsec3Set.covering(s: Nsec3Set, n: [u8]) -> Option<u64> {
+    let h = s.hash(n)
+    for i in 0..s.list.len() {
+        let e = s.list[i]
+        let after = std.bytes.cmp(e.hash, h) is .Less
+        let before = std.bytes.cmp(h, e.next) is .Less
+        // The last record of the chain points back to the first.
+        let wraps = !(std.bytes.cmp(e.hash, e.next) is .Less)
+        if (after && before) || (wraps && (after || before)) { return .Some(i) }
+    }
+    .None
+}
+
+/// The closest existing parent of `n` (RFC 5155 8.3): its labels and the record that covers the name one label longer.
+priv fn Nsec3Set.encloser(s: Nsec3Set, zone: [u8], n: [u8]) -> Option<(u64, u64)> {
+    let k = name_labels(n)
+    let least = name_labels(zone)
+    while k > least {
+        k -= 1
+        let .Some(m) = s.matching(name_tail(n, k)) else { continue }
+        if blind_below(0, true, s.list[m].types, n) { return .None }
+        let c = s.covering(name_tail(n, k + 1))?
+        return .Some((k, c))
+    }
+    .None
+}
+
+priv fn nsec3_data(s: Nsec3Set, zone: [u8], n: [u8], t: u16) -> Denial {
+    if s.matching(n) is .Some(m) { return at_name(s.list[m].types, n, t) }
+    let .Some((ce, c)) = s.encloser(zone, n) else { return .None }
+    if t == TYPE_DS && s.list[c].optout { return .Unsigned }
+    if s.matching(wildcard_of(n, ce)) is .Some(w) && !has_type(s.list[w].types, t) && !has_type(s.list[w].types, TYPE_CNAME) {
+        // An opt-out range may hold an unsigned delegation at the closer name (RFC 5155 9.2).
+        return if s.list[c].optout { .Unsigned } else { .Proven }
+    }
+    .None
+}
+
+priv fn nsec3_name(s: Nsec3Set, zone: [u8], n: [u8]) -> Denial {
+    let .Some((ce, c)) = s.encloser(zone, n) else { return .None }
+    if s.covering(wildcard_of(n, ce)) is .None { return .None }
+    if s.list[c].optout { .Unsigned } else { .Proven }
+}
+
+/// Type `t` is not at the name `n` of `zone`, by the signed records `uses` of `rrs`.
+pub fn deny_data(rrs: [Rr], uses: [u64], zone: [u8], n: [u8], t: u16) -> Denial {
+    if !name_under(n, zone) { return .None }
+    let plain = nsec_data(nsecs(rrs, uses), n, t)
+    if plain != .None { return plain }
+    let s = nsec3s(rrs, uses, zone)
+    if s.list.is_empty() { return .None }
+    if s.iterations > MAX_NSEC3_ITERATIONS { .Unsigned } else { nsec3_data(s, zone, n, t) }
+}
+
+/// The name `n` does not exist in `zone` and no wildcard stands in for it.
+pub fn deny_name(rrs: [Rr], uses: [u64], zone: [u8], n: [u8]) -> Denial {
+    if !name_under(n, zone) { return .None }
+    let plain = nsec_name(nsecs(rrs, uses), n)
+    if plain != .None { return plain }
+    let s = nsec3s(rrs, uses, zone)
+    if s.list.is_empty() { return .None }
+    if s.iterations > MAX_NSEC3_ITERATIONS { .Unsigned } else { nsec3_name(s, zone, n) }
+}
+
+/// For an answer made from a wildcard whose parent has `labels` labels: no closer name than the
+/// wildcard exists for `n` (RFC 4035 5.3.4). Not secure when an NSEC3 opt-out range says so (RFC 5155 9.2).
+pub fn deny_closer(rrs: [Rr], uses: [u64], zone: [u8], n: [u8], labels: u64) -> Denial {
+    if !name_under(n, zone) { return .None }
+    if nsec_gap(nsecs(rrs, uses), n) is .Some((_, ce)) && ce == labels { return .Proven }
+    let s = nsec3s(rrs, uses, zone)
+    if s.list.is_empty() { return .None }
+    if s.iterations > MAX_NSEC3_ITERATIONS { return .Unsigned }
+    let .Some(c) = s.covering(name_tail(n, labels + 1)) else { return .None }
+    if s.list[c].optout { .Unsigned } else { .Proven }
+}

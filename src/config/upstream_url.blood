@@ -1,0 +1,248 @@
+namespace hemux
+
+/// Reads one `upstream.address` entry.
+pub fn parse_upstream(url: str) -> Upstream fails { ConfigError } {
+    for i in 0..url.len() {
+        if url.byte(i) <= ' ' || url.byte(i) >= 127 { bad_url(url, "must be printable ASCII without spaces")? }
+    }
+    if url.starts_with("sdns://") { return stamp_upstream(url)? }
+    if url.starts_with("odoh://") { return odoh_upstream(url)? }
+    let protocol: Protocol = .Udp
+    let start: u64 = 6
+    let port: u16 = 53
+    if url.starts_with("h3://") {
+        protocol = .H3
+        start = 5
+        port = 443
+    } else if url.starts_with("https://") {
+        protocol = .Https
+        start = 8
+        port = 443
+    } else if url.starts_with("quic://") {
+        protocol = .Quic
+        start = 7
+        port = 853
+    } else if !url.starts_with("udp://") {
+        bad_url(url, "must start with h3://, https://, quic://, udp://, sdns:// or odoh://")?
+    }
+    let end = url.len()
+    let fragment: Option<str> = .None
+    if find_char(url, '#', start) is .Some(hash) {
+        fragment = .Some(url[hash + 1..].clone())
+        end = hash
+    }
+    let rest: str = url[start..end].clone()
+    let slash: u64 = match find_char(rest, '/', 0) {
+        .Some(i) => i,
+        .None => rest.len(),
+    }
+    let authority: str = rest[..slash].clone()
+    let path: str = rest[slash..].clone()
+    let web = protocol == .H3 || protocol == .Https
+    if web && path.is_empty() { bad_url(url, "needs a path such as /dns-query")? }
+    if !web && path.len() > 1 { bad_url(url, "takes no path")? }
+    if !web { path = "" }
+    let (addr, host, authority) = host_addr(authority, move fragment, port, url)?
+    Upstream { url: url.clone(), protocol, addr, host, authority, path }
+}
+
+priv fn bad_url(url: str, why: str) fails { ConfigError } {
+    fail ConfigError { msg: "upstream '$url': $why" }
+}
+
+priv fn find_char(s: str, c: u8, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == c { return .Some(i) }
+    }
+    .None
+}
+
+/// An address, `[v6]` included; None when `s` is not one.
+priv fn ip_addr(s: str) -> Option<std.sys.IpAddr> {
+    let bare: str = if s.len() > 2 && s.starts_with("[") && s.ends_with("]") { s[1..s.len() - 1].clone() } else { s.clone() }
+    match try std.sys.IpAddr.parse(bare) {
+        .Ok(ip) => .Some(ip),
+        .Err(_) => .None,
+    }
+}
+
+/// `host[:port]`: the host without brackets and the port.
+priv fn split_port(authority: str, default_port: u16, url: str) -> (str, u16) fails { ConfigError } {
+    let colon: Option<u64> = .None
+    let end: u64 = authority.len()
+    if authority.starts_with("[") {
+        let .Some(close) = find_char(authority, ']', 1) else {
+            bad_url(url, "the IPv6 address has no closing ]")?
+            return ("", 0)
+        }
+        end = close + 1
+        if end < authority.len() {
+            if authority.byte(end) != ':' { bad_url(url, "bad host")? }
+            colon = .Some(end)
+        }
+    } else {
+        colon = find_char(authority, ':', 0)
+    }
+    let port = default_port
+    if colon is .Some(at) {
+        let p: u64 = 0
+        for i in at + 1..authority.len() {
+            let c = authority.byte(i)
+            if c < '0' || c > '9' || p > 65_535 { bad_url(url, "bad port (an IPv6 address needs [ ])")? }
+            p = p * 10 + (c - '0').to_u64()
+        }
+        if p == 0 || p > 65_535 { bad_url(url, "bad port (an IPv6 address needs [ ])")? }
+        port = p.to_u16()
+        end = at
+    }
+    let host: str = if authority.starts_with("[") {
+        let inner: str = authority[1..end - 1].clone()
+        if !inner.contains(":") || ip_addr(inner) is .None { bad_url(url, "bad IPv6 address")? }
+        inner
+    } else {
+        authority[..end].clone()
+    }
+    (host, port)
+}
+
+/// Where to send, the name the certificate must have, and the Host header. A host that is a
+/// name needs its address, since there is no bootstrap resolver.
+priv fn host_addr(authority: str, move fragment: Option<str>, default_port: u16, url: str) -> (std.sys.SocketAddr, str, str) fails { ConfigError } {
+    let (host, port) = split_port(authority, default_port, url)?
+    let ip: std.sys.IpAddr = match ip_addr(host) {
+        .Some(ip) => {
+            if fragment is .Some(_) { bad_url(url, "#address is only for a host name")? }
+            ip
+        }
+        .None => {
+            let wire = [0u8; 256]
+            if domain_wire(std.bytes.of_str(host), mut wire) == 0 { bad_url(url, "bad host")? }
+            let .Some(text) = fragment else {
+                bad_url(url, "add the address of the host name as #1.2.3.4 (there is no bootstrap resolver)")?
+                return (std.sys.SocketAddr.localhost(port), "", "")
+            }
+            let .Some(ip) = ip_addr(text) else {
+                bad_url(url, "what follows # must be an IP address")?
+                return (std.sys.SocketAddr.localhost(port), "", "")
+            }
+            ip
+        }
+    }
+    let shown: str = if host.contains(":") { "[$host]" } else { host.clone() }
+    if port != 443 { shown = "$shown:$port" }
+    (std.sys.SocketAddr.from_ip(ip, port), host, shown)
+}
+
+/// The next length-prefixed field of a stamp.
+priv fn stamp_field(data: Vec<u8>, mut at: u64, url: str) -> str fails { ConfigError } {
+    if at >= data.len() || data[at].to_u64() > data.len() - at - 1 { bad_url(url, "the stamp is cut short")? }
+    let out = std.bytes.Bytes.new()
+    let end = at + 1 + data[at].to_u64()
+    for i in at + 1..end {
+        if data[i] <= ' ' || data[i] >= 127 { bad_url(url, "bad text in the stamp")? }
+        out.push_byte(data[i])
+    }
+    at = end
+    let text = out.to_str() catch { _ => "" }
+    text
+}
+
+/// A DNSCrypt stamp: protocol 1, 8 bytes of properties, then address, public key and provider name.
+priv fn stamp_upstream(url: str) -> Upstream fails { ConfigError } {
+    let text: str = url[7..].clone()
+    let data = match try std.enc.base64_decode_vec(std.bytes.of_str(text), std.enc.Base64.UrlNoPad) {
+        .Ok(d) => d,
+        .Err(_) => {
+            bad_url(url, "the stamp is not base64url")?
+            Vec.new()
+        }
+    }
+    if data.len() < 9 || data[0] != 1 { bad_url(url, "only DNSCrypt stamps are supported")? }
+    let at: u64 = 9
+    let server = stamp_field(data, mut at, url)?
+    if at >= data.len() || data[at] != 32 || data.len() - at < 33 { bad_url(url, "the stamp's public key must be 32 bytes")? }
+    let public_key = data.view_of()[at + 1..at + 33].to_vec()
+    at += 33
+    let provider = stamp_field(data, mut at, url)?
+    if at != data.len() || provider.is_empty() { bad_url(url, "bad stamp")? }
+    let (host, port) = split_port(server, 443, url)?
+    let .Some(ip) = ip_addr(host) else {
+        bad_url(url, "the stamp has no server address")?
+        return Upstream { url: url.clone(), protocol: .DnsCrypt, addr: std.sys.SocketAddr.localhost(port), host, authority: server, path: "" }
+    }
+    Upstream {
+        url: url.clone(),
+        protocol: .DnsCrypt,
+        addr: std.sys.SocketAddr.from_ip(ip, port),
+        host,
+        authority: server,
+        path: "",
+        stamp: .Some(Stamp { public_key, provider }),
+    }
+}
+
+/// `host/path` split, the path with its slash.
+priv fn host_path(s: str, url: str) -> (str, str) fails { ConfigError } {
+    let .Some(slash) = find_char(s, '/', 0) else {
+        bad_url(url, "the target and the relay each need a path")?
+        return ("", "")
+    }
+    (s[..slash].clone(), s[slash..].clone())
+}
+
+/// `odoh://target/path?ip=..&relay=host/path&relay_ip=..`
+priv fn odoh_upstream(url: str) -> Upstream fails { ConfigError } {
+    let .Some(mark) = find_char(url, '?', 7) else {
+        bad_url(url, "needs ?relay=host/path")?
+        return parse_upstream("")?
+    }
+    let target: str = url[7..mark].clone()
+    let ip: Option<str> = .None
+    let relay: Option<str> = .None
+    let relay_ip: Option<str> = .None
+    let at = mark + 1
+    while at < url.len() {
+        let end: u64 = match find_char(url, '&', at) {
+            .Some(i) => i,
+            .None => url.len(),
+        }
+        let pair: str = url[at..end].clone()
+        if pair.starts_with("ip=") {
+            ip = .Some(pair[3..].clone())
+        } else if pair.starts_with("relay=") {
+            relay = .Some(pair[6..].clone())
+        } else if pair.starts_with("relay_ip=") {
+            relay_ip = .Some(pair[9..].clone())
+        } else {
+            bad_url(url, "only ip=, relay= and relay_ip= are known")?
+        }
+        at = end + 1
+    }
+    let .Some(relay) = relay else {
+        bad_url(url, "needs relay=host/path")?
+        return parse_upstream("")?
+    }
+    let (target_authority, target_path) = host_path(target, url)?
+    let (relay_authority, relay_path) = host_path(relay, url)?
+    let (target_addr, target_host, target_authority) = host_addr(target_authority, move ip, 443, url)?
+    let (addr, host, authority) = host_addr(relay_authority, move relay_ip, 443, url)?
+    if lower(host) == lower(target_host) { bad_url(url, "the relay and the target must be different hosts")? }
+    Upstream {
+        url: url.clone(),
+        protocol: .Odoh,
+        addr,
+        host,
+        authority,
+        path: relay_path,
+        target: .Some(OdohTarget { addr: target_addr, host: target_host, authority: target_authority, path: target_path }),
+    }
+}
+
+priv fn lower(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out
+}

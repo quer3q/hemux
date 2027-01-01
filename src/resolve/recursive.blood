@@ -1,0 +1,481 @@
+namespace hemux
+
+/// The root servers. shortcut: only IPv4 name servers are asked; add AAAA glue and lookups when a zone has IPv6-only servers
+priv const ROOTS: [[u8; 4]; 13] = [
+    [198, 41, 0, 4], [170, 247, 170, 2], [192, 33, 4, 12], [199, 7, 91, 13], [192, 203, 230, 10], [192, 5, 5, 241], [192, 112, 36, 4],
+    [198, 97, 190, 53], [192, 36, 148, 17], [192, 58, 128, 30], [193, 0, 14, 129], [199, 7, 83, 42], [202, 12, 27, 33],
+]
+priv const DNS_PORT: u16 = 53
+/// The limits for one client question.
+priv const MAX_REFERRALS: u64 = 10
+priv const MAX_CNAMES: u64 = 8
+priv const MAX_QUERIES: u64 = 48
+priv const SERVER_WAIT_NS: u64 = 400_000_000
+/// Lookups of name server addresses inside each other.
+priv const MAX_DEPTH: u64 = 4
+priv const MAX_JOBS: u64 = 64
+priv const MAX_SERVERS: u64 = 16
+priv const MAX_DELEGATIONS: u64 = 64
+priv const NO_PARENT: u64 = std.u64.MAX
+/// A delegation is kept this long at least, so that a TTL of 0 does not send every question to the parent.
+priv const MIN_DELEGATION_SECS: u32 = 5
+
+priv struct NameServer {
+    name: Vec<u8>,
+    /// Four bytes, or empty while the address is not known.
+    addr: Vec<u8>,
+    tried: bool,
+}
+
+/// The name servers of a zone, as its parent named them.
+priv struct Delegation {
+    zone: Vec<u8>,
+    servers: Vec<NameServer>,
+    until: u64,
+}
+
+/// One name being resolved: a request of the server, or the address of a name server for another job.
+priv linear struct Job {
+    id: u64,
+    /// The job that waits for this address, and the request all of them work for.
+    parent: u64,
+    top: u64,
+    depth: u64,
+    /// Name, type and class as asked.
+    question: Vec<u8>,
+    dnssec_ok: bool,
+    /// What is asked now: the name changes with every CNAME.
+    name: Vec<u8>,
+    rtype: u16,
+    zone: Vec<u8>,
+    servers: Vec<NameServer>,
+    referrals: u64,
+    cnames: u64,
+    /// Counted on the request only, for itself and the jobs below it.
+    queries: u64,
+    seen: Vec<Vec<u8>>,
+    /// The records of the answer so far.
+    acc: Vec<Rr>,
+    /// A job below looks up a name server address.
+    waiting: bool,
+    /// The query that is out, if any, its socket slot and when it was sent.
+    x: Vec<Exchange>,
+    slot: u64,
+    sent: u64,
+}
+
+/// Own resolution from the root servers down, in the shape of a link: the server asks it like any upstream.
+pub linear struct Recursive {
+    base: u64,
+    jobs: Vec<Job>,
+    /// Bit i: slot i has a socket.
+    used: u64,
+    next_id: u64,
+    /// Jobs that can go on.
+    todo: Vec<u64>,
+    events: Vec<LinkEvent>,
+    /// shortcut: delegations live here and not in the server's cache, which a link cannot reach; move them when the cache gets record sets
+    zones: Vec<Delegation>,
+}
+
+pub fn Recursive.open(base: u64) -> Recursive {
+    Recursive { base, jobs: Vec.new_linear(), used: 0, next_id: 0, todo: [], events: [], zones: [] }
+}
+
+priv fn Recursive.index(r: Recursive, id: u64) -> Option<u64> {
+    for i in 0..r.jobs.len_linear() {
+        if r.jobs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Recursive.spawn(mut r: Recursive, parent: u64, top: u64, depth: u64, name: [u8], rtype: u16, dnssec_ok: bool) -> u64 {
+    let id = r.next_id
+    r.next_id += 1
+    let question: Vec<u8> = name.to_vec()
+    question.push_u16_be(rtype)
+    question.push_u16_be(1)
+    r.jobs.push_linear(Job {
+        id, parent, top: if parent == NO_PARENT { id } else { top }, depth, question: move question, dnssec_ok, name: name.to_vec(), rtype,
+        zone: [], servers: [], referrals: 0, cnames: 0, queries: 0, seen: [], acc: [], waiting: false, x: Vec.new_linear(), slot: 0, sent: 0,
+    })
+    r.todo.push(id)
+    id
+}
+
+pub fn Recursive.ask(mut r: Recursive, wire: [u8], mut io: LinkIo, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let q = parse_query(wire) catch { _ => return .None }
+    if r.jobs.len_linear() >= MAX_JOBS { return .None }
+    let id = r.spawn(NO_PARENT, 0, 0, q.name(), q.qtype, q.dnssec_ok)
+    r.drive(mut io, now)
+    .Some(id)
+}
+
+pub fn Recursive.cancel(mut r: Recursive, id: u64, mut io: LinkIo) needs { std.sys.Net, std.sys.Poll } {
+    r.discard(id, mut io)
+}
+
+/// Closes the socket of job `ji`, if it has one.
+priv fn Recursive.unplug(mut r: Recursive, ji: u64, mut io: LinkIo) needs { std.sys.Net, std.sys.Poll } {
+    let .Ok(x) = try r.jobs[ji].x.swap_remove(0) else { return }
+    r.used &= ~(1 << r.jobs[ji].slot)
+    x.close(mut io.poller)
+}
+
+/// Removes job `id` and every job that works for it, without an event.
+priv fn Recursive.discard(mut r: Recursive, id: u64, mut io: LinkIo) needs { std.sys.Net, std.sys.Poll } {
+    let ids: Vec<u64> = [id]
+    loop {
+        let cur = ids.pop() catch { _ => break }
+        for i in 0..r.jobs.len_linear() {
+            if r.jobs[i].parent == cur { ids.push(r.jobs[i].id) }
+        }
+        let .Some(ji) = r.index(cur) else { continue }
+        r.unplug(ji, mut io)
+        let .Ok(job) = try r.jobs.swap_remove(ji) else { continue }
+        let Job { x, .. } = move job
+        x.drain_with { move e => {
+            let Exchange { fd, .. } = move e
+            std.sys.Net.close_quiet(move fd)
+        } }
+    }
+}
+
+/// Sets the addresses of the name server `name` where they are not known yet.
+priv fn fill_addresses(mut servers: Vec<NameServer>, name: [u8], addrs: [Vec<u8>]) {
+    for a in addrs {
+        let known = servers.any { s => s.name.view_of().eq(name) && s.addr == a }
+        if known { continue }
+        let free = servers.find_index { s => s.name.view_of().eq(name) && s.addr.is_empty() }
+        match free {
+            .Some(i) => {
+                servers[i].addr = a.clone()
+                servers[i].tried = false
+            }
+            .None => { if servers.len() < MAX_SERVERS { servers.push(NameServer { name: name.to_vec(), addr: a.clone(), tried: false }) } }
+        }
+    }
+}
+
+/// Ends job `ji`: a request gets its answer with `rcode` or, when `ok` is false, fails; an address
+/// lookup hands what it found to the job that waits for it.
+priv fn Recursive.end(mut r: Recursive, ji: u64, ok: bool, rcode: u16, mut io: LinkIo) needs { std.sys.Net, std.sys.Poll } {
+    let id = r.jobs[ji].id
+    let parent = r.jobs[ji].parent
+    if parent == NO_PARENT {
+        if ok {
+            let body = std.bytes.Bytes.new()
+            build_response(0x8180 | rcode, r.jobs[ji].question, r.jobs[ji].acc, r.jobs[ji].dnssec_ok, mut body)
+            r.events.push(.Answer { id, body: move body })
+        } else {
+            r.events.push(.Failed { id })
+        }
+    } else if r.index(parent) is .Some(pi) {
+        let addrs: Vec<Vec<u8>> = []
+        let ttl = MAX_TTL
+        for a in r.jobs[ji].acc {
+            if ok && a.section == 1 && a.rtype == TYPE_A && a.rdata.len() == 4 {
+                addrs.push(a.rdata.clone())
+                ttl = std.num.min(ttl, a.ttl)
+            }
+        }
+        // An address is not used longer than its record lives, counted from the question for it.
+        let until = r.jobs[ji].sent + std.num.max(ttl, MIN_DELEGATION_SECS).to_u64() * 1_000_000_000
+        let name: Vec<u8> = r.jobs[ji].question.view_of()[0..r.jobs[ji].question.len() - 4].to_vec()
+        let zone = r.jobs[pi].zone.clone()
+        fill_addresses(mut r.jobs[pi].servers, name, addrs)
+        for zi in 0..r.zones.len() {
+            if r.zones[zi].zone != zone || addrs.is_empty() { continue }
+            fill_addresses(mut r.zones[zi].servers, name, addrs)
+            r.zones[zi].until = std.num.min(r.zones[zi].until, until)
+        }
+        r.jobs[pi].waiting = false
+        r.todo.push(parent)
+    }
+    r.discard(id, mut io)
+}
+
+/// The closest zone above the name of job `ji` whose servers are known, else the root.
+priv fn Recursive.start_zone(mut r: Recursive, ji: u64, now: u64) {
+    let best: Option<u64> = .None
+    for i in 0..r.zones.len() {
+        let z = r.zones[i]
+        // DS is a question for the parent of the name.
+        let fits = z.until > now && name_under(r.jobs[ji].name, z.zone) && (r.jobs[ji].rtype != TYPE_DS || z.zone.len() < r.jobs[ji].name.len())
+        if fits && (best is .None || z.zone.len() > r.zones[best ?? 0].zone.len()) { best = .Some(i) }
+    }
+    if best is .Some(i) {
+        r.jobs[ji].zone = r.zones[i].zone.clone()
+        r.jobs[ji].servers = r.zones[i].servers.clone()
+        return
+    }
+    let servers: Vec<NameServer> = []
+    for i in 0..13u64 {
+        servers.push(NameServer { name: [], addr: ROOTS[(r.jobs[ji].id % 13 + i) % 13].to_vec(), tried: false })
+    }
+    r.jobs[ji].zone = [0]
+    r.jobs[ji].servers = move servers
+}
+
+/// Whether job `ji` or a job it works for already looks for `name`.
+priv fn Recursive.in_chain(r: Recursive, ji: u64, name: [u8]) -> bool {
+    loop (i: u64 = ji) {
+        if r.jobs[i].name.view_of().eq(name) { break true }
+        let .Some(up) = r.index(r.jobs[i].parent) else { break false }
+        continue(up)
+    }
+}
+
+/// Moves job `id` on until it waits for a server or for an address, or ends.
+priv fn Recursive.step(mut r: Recursive, id: u64, mut io: LinkIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Some(ji) = r.index(id) else { return }
+    if r.jobs[ji].waiting || r.jobs[ji].x.len_linear() > 0 { return }
+    if r.jobs[ji].servers.is_empty() { r.start_zone(ji, now) }
+    loop {
+        let with_address = r.jobs[ji].servers.find_index { s => !s.tried && !s.addr.is_empty() }
+        if with_address is .Some(si) {
+            r.jobs[ji].servers[si].tried = true
+            let slot = (~r.used).trailing_zeros()
+            let .Some(ti) = r.index(r.jobs[ji].top) else { return }
+            if r.jobs[ti].queries >= MAX_QUERIES || slot >= LINK_SLOTS {
+                r.end(ji, false, 0, mut io)
+                return
+            }
+            r.jobs[ti].queries += 1
+            let a = r.jobs[ji].servers[si].addr.clone()
+            let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([a[0], a[1], a[2], a[3]]), DNS_PORT)
+            let wire = std.bytes.Bytes.with_capacity(64)
+            // No RD: the server answers for its own zones only.
+            wire.push_u32_be(0)
+            wire.push_u16_be(1)
+            wire.push_u32_be(0)
+            wire.push_u16_be(1)
+            wire.push_bytes(r.jobs[ji].name)
+            wire.push_u16_be(r.jobs[ji].rtype)
+            wire.push_u16_be(1)
+            wire.push_byte(0)
+            wire.push_u16_be(TYPE_OPT)
+            wire.push_u16_be(UDP_MAX.to_u16())
+            wire.push_u32_be(if r.jobs[ji].dnssec_ok { 0x8000 } else { 0 })
+            wire.push_u16_be(0)
+            let .Some(x) = Exchange.start(addr, wire, mut io.poller, r.base + slot) else { continue }
+            r.used |= 1 << slot
+            r.jobs[ji].slot = slot
+            r.jobs[ji].sent = now
+            r.jobs[ji].x.push_linear(move x)
+            return
+        }
+        // A name server without glue is looked up first.
+        let .Some(si) = r.jobs[ji].servers.find_index { s => !s.tried } else {
+            let dead = r.jobs[ji].zone.clone()
+            r.zones.retain { z => z.zone != dead }
+            r.end(ji, false, 0, mut io)
+            return
+        }
+        r.jobs[ji].servers[si].tried = true
+        let ns = r.jobs[ji].servers[si].name.clone()
+        if r.jobs[ji].depth >= MAX_DEPTH || r.jobs.len_linear() >= MAX_JOBS || r.in_chain(ji, ns) { continue }
+        r.jobs[ji].waiting = true
+        let top = r.jobs[ji].top
+        let depth = r.jobs[ji].depth + 1
+        let _ = r.spawn(id, top, depth, ns, TYPE_A, false)
+        return
+    }
+}
+
+priv fn Recursive.drive(mut r: Recursive, mut io: LinkIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    loop {
+        let id = r.todo.pop() catch { _ => break }
+        r.step(id, mut io, now)
+    }
+}
+
+/// Appends the records of `rrs` in `section` at `name` with type `rtype`, and the signatures over them.
+priv fn collect(rrs: [Rr], section: u8, name: [u8], rtype: u16, mut acc: Vec<Rr>) {
+    for a in rrs {
+        let covers = a.rtype == TYPE_RRSIG && a.rdata.len() >= 2 && rd16(a.rdata, 0) == rtype
+        if a.section == section && (a.rtype == rtype || covers) && a.name.view_of().eq(name) { acc.push(a.clone()) }
+    }
+}
+
+/// Appends what the authority section of zone `zone` holds of the types `types`, with signatures.
+priv fn collect_authority(rrs: [Rr], zone: [u8], types: [u16], mut acc: Vec<Rr>) {
+    for a in rrs {
+        let t = if a.rtype == TYPE_RRSIG && a.rdata.len() >= 2 { rd16(a.rdata, 0) } else { a.rtype }
+        if a.section == 2 && name_under(a.name, zone) && (types.any { x => x == t }) { acc.push(a.clone()) }
+    }
+}
+
+priv fn Recursive.remember(mut r: Recursive, zone: [u8], move servers: Vec<NameServer>, until: u64) {
+    let d = Delegation { zone: zone.to_vec(), servers: move servers, until }
+    let known = r.zones.find_index { z => z.zone.view_of().eq(zone) }
+    if known is .Some(i) {
+        r.zones[i] = move d
+        return
+    }
+    if r.zones.len() < MAX_DELEGATIONS {
+        r.zones.push(move d)
+        return
+    }
+    let victim: u64 = 0
+    for i in 1..r.zones.len() {
+        if r.zones[i].until < r.zones[victim].until { victim = i }
+    }
+    r.zones[victim] = move d
+}
+
+/// Reads the response `body` of a server of the job's zone: an answer ends the job, a CNAME or a
+/// referral gives it a new name or zone, anything else leaves it to the next server.
+priv fn Recursive.digest(mut r: Recursive, ji: u64, body: [u8], mut io: LinkIo, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if body.len() < 12 { return }
+    let rcode = (body[3] & 0x0F).to_u16()
+    let .Ok(rrs) = try parse_records(body) else { return }
+    if rcode != 0 && rcode != 3 { return }
+    let zone = r.jobs[ji].zone.clone()
+    let rtype = r.jobs[ji].rtype
+    let asked: Vec<u8> = r.jobs[ji].question.view_of()[0..r.jobs[ji].question.len() - 4].to_vec()
+    let name = r.jobs[ji].name.clone()
+    let found = false
+    let moved = false
+    // Only the records of the name asked for count, and only inside the zone of this server.
+    while name_under(name, zone) {
+        if (rrs.any { a => a.section == 1 && a.rtype == rtype && a.name == name }) {
+            collect(rrs, 1, name, rtype, mut r.jobs[ji].acc)
+            found = true
+            break
+        }
+        let .Some(ci) = rrs.find_index { a => a.section == 1 && a.rtype == TYPE_CNAME && a.name == name } else { break }
+        let target: Vec<u8> = []
+        if (try name_at(rrs[ci].rdata, 0, true, mut target)) is .Err(_) { return }
+        r.jobs[ji].cnames += 1
+        if r.jobs[ji].cnames > MAX_CNAMES || target == asked || r.jobs[ji].seen.contains(target) {
+            r.end(ji, false, 0, mut io)
+            return
+        }
+        // A DNAME that the CNAME was made from goes along, for its signature.
+        for a in rrs {
+            let dname = a.rtype == TYPE_DNAME || (a.rtype == TYPE_RRSIG && a.rdata.len() >= 2 && rd16(a.rdata, 0) == TYPE_DNAME)
+            if a.section == 1 && dname && a.name.len() < name.len() && name_under(name, a.name) && name_under(a.name, zone) { r.jobs[ji].acc.push(a.clone()) }
+        }
+        collect(rrs, 1, name, TYPE_CNAME, mut r.jobs[ji].acc)
+        r.jobs[ji].seen.push(target.clone())
+        name = move target
+        moved = true
+    }
+    r.jobs[ji].name = name.clone()
+    if found {
+        // The proof that goes with an answer from a wildcard.
+        collect_authority(rrs, zone, [TYPE_NSEC, TYPE_NSEC3], mut r.jobs[ji].acc)
+        r.end(ji, true, 0, mut io)
+        return
+    }
+    if moved {
+        collect_authority(rrs, zone, [TYPE_NSEC, TYPE_NSEC3], mut r.jobs[ji].acc)
+        // The new name starts again from the closest zone that is known.
+        r.jobs[ji].servers.clear()
+        r.jobs[ji].referrals = 0
+        return
+    }
+    let soa = rrs.any { a => a.section == 2 && a.rtype == TYPE_SOA }
+    // A referral counts only when its zone is below this one and holds the name.
+    let cut = rrs.find_index { a => a.section == 2 && a.rtype == TYPE_NS && a.name.len() > zone.len() && name_under(a.name, zone) && name_under(name, a.name) && (rtype != TYPE_DS || a.name != name) }
+    if rcode == 0 && !soa && cut is .Some(ni) {
+        let child = rrs[ni].name.clone()
+        let servers: Vec<NameServer> = []
+        let ttl = MAX_TTL
+        for a in rrs {
+            if a.section != 2 || a.rtype != TYPE_NS || a.name != child { continue }
+            let ns: Vec<u8> = []
+            if (try name_at(a.rdata, 0, true, mut ns)) is .Err(_) { continue }
+            ttl = std.num.min(ttl, a.ttl)
+            let before = servers.len()
+            // Glue counts only for a name server inside the zone that sent the referral.
+            if name_under(ns, zone) {
+                for g in rrs {
+                    if g.section == 3 && g.rtype == TYPE_A && g.rdata.len() == 4 && g.name == ns && servers.len() < MAX_SERVERS {
+                        servers.push(NameServer { name: ns.clone(), addr: g.rdata.clone(), tried: false })
+                        ttl = std.num.min(ttl, g.ttl)
+                    }
+                }
+            }
+            if servers.len() == before && servers.len() < MAX_SERVERS { servers.push(NameServer { name: move ns, addr: [], tried: false }) }
+        }
+        r.jobs[ji].referrals += 1
+        if servers.is_empty() { return }
+        if r.jobs[ji].referrals > MAX_REFERRALS {
+            r.end(ji, false, 0, mut io)
+            return
+        }
+        r.remember(child, servers.clone(), now + std.num.max(ttl, MIN_DELEGATION_SECS).to_u64() * 1_000_000_000)
+        r.jobs[ji].zone = move child
+        r.jobs[ji].servers = move servers
+        return
+    }
+    if rcode == 3 || soa || (body[2] & 0x04) != 0 {
+        collect_authority(rrs, zone, [TYPE_SOA, TYPE_NSEC, TYPE_NSEC3], mut r.jobs[ji].acc)
+        r.end(ji, true, rcode, mut io)
+    }
+}
+
+pub fn Recursive.receive(mut r: Recursive, slot: u64, ev: std.sys.PollEvent, mut io: LinkIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for ji in 0..r.jobs.len_linear() {
+        if r.jobs[ji].x.len_linear() == 0 || r.jobs[ji].slot != slot { continue }
+        let id = r.jobs[ji].id
+        let was_tcp = r.jobs[ji].x[0].tcp
+        let got = r.jobs[ji].x[0].step(ev, mut io.poller, mut io.buf)
+        match move got {
+            .Waiting => {
+                if !was_tcp && r.jobs[ji].x[0].tcp { r.jobs[ji].sent = now }
+                return
+            }
+            .Failed => r.unplug(ji, mut io)
+            .Answer(body) => {
+                r.unplug(ji, mut io)
+                r.digest(ji, body, mut io, now)
+            }
+        }
+        r.todo.push(id)
+        break
+    }
+    r.drive(mut io, now)
+}
+
+/// A server that does not answer in time is left for the next one.
+pub fn Recursive.flush(mut r: Recursive, mut io: LinkIo, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for ji in 0..r.jobs.len_linear() {
+        if r.jobs[ji].x.len_linear() > 0 && now >= r.jobs[ji].sent + SERVER_WAIT_NS {
+            r.unplug(ji, mut io)
+            let id = r.jobs[ji].id
+            r.todo.push(id)
+        }
+    }
+    r.drive(mut io, now)
+}
+
+pub fn Recursive.next_expiry(r: Recursive) -> u64 {
+    let next = std.u64.MAX
+    for ji in 0..r.jobs.len_linear() {
+        if r.jobs[ji].x.len_linear() > 0 { next = std.num.min(next, r.jobs[ji].sent + SERVER_WAIT_NS) }
+    }
+    next
+}
+
+pub fn Recursive.next_event(mut r: Recursive) -> Option<LinkEvent> {
+    let ev = r.events.pop() catch { _ => return .None }
+    .Some(move ev)
+}
+
+pub fn Recursive.close(move r: Recursive, mut io: LinkIo) needs { std.sys.Net, std.sys.Poll } {
+    while r.jobs.len_linear() > 0 {
+        let id = r.jobs[0].id
+        r.discard(id, mut io)
+    }
+    let Recursive { jobs, .. } = move r
+    jobs.drain_with { move j => {
+        let Job { x, .. } = move j
+        x.drain_with { move e => {
+            let Exchange { fd, .. } = move e
+            std.sys.Net.close_quiet(move fd)
+        } }
+    } }
+}

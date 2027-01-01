@@ -1,0 +1,280 @@
+namespace hemux
+
+/// A plain DNS query without an answer after this long has failed.
+priv const UDP_WAIT_NS: u64 = 2_000_000_000
+/// The size the upstream query offers in its OPT record.
+priv const UDP_ANSWER_MAX: u64 = 4096
+
+/// Where an exchange is after an event.
+pub enum Exchanged {
+    Waiting,
+    /// The answer, with DNS id 0.
+    Answer(std.bytes.Bytes),
+    Failed,
+}
+
+/// One question to one server from a new socket: over UDP, and again over TCP when that answer is
+/// truncated. It watches its own socket under `token` and needs no link, only the events.
+/// The question is a DNS message or a DNSCrypt query, which is one inside a box.
+pub linear struct Exchange {
+    fd: std.os.Fd,
+    addr: std.sys.SocketAddr,
+    token: u64,
+    /// What is sent: the query with its random id, or the DNSCrypt query.
+    query: std.bytes.Bytes,
+    /// Header and question: an answer must repeat the question.
+    echo: u64,
+    /// The key that opens the answer of a DNSCrypt query; empty for a plain one.
+    key: Vec<u8>,
+    tcp: bool,
+    connecting: bool,
+    /// TCP: what is left to send, and the answer so far with its length prefix.
+    tx: std.bytes.Bytes,
+    rx: std.bytes.Bytes,
+}
+
+/// The length of header and question of the query `wire`, `.None` when it has no whole question.
+priv fn question_end(wire: [u8]) -> Option<u64> {
+    loop (i: u64 = 12) {
+        if i >= wire.len() { break .None }
+        let n = wire[i].to_u64()
+        if n > 63 { break .None }
+        if n == 0 { break if i + 5 <= wire.len() { .Some(i + 5) } else { .None } }
+        continue(i + 1 + n)
+    }
+}
+
+priv fn udp_socket(addr: std.sys.SocketAddr, mut poller: std.sys.Poller, token: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    // Port 0: the kernel picks a random free port for each socket.
+    let fd = std.sys.bind_udp(if addr.is_v4() { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) })?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))?
+    fd
+}
+
+/// Sends the DNS query `wire` to `addr` with a new random id. `.None` when it cannot be sent.
+pub fn Exchange.start(addr: std.sys.SocketAddr, wire: [u8], mut poller: std.sys.Poller, token: u64) -> Option<Exchange> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if wire.len() > 65_535 { return .None }
+    let .Some(echo) = question_end(wire) else { return .None }
+    let id = std.sys.Random.bytes(2) catch { _ => return .None }
+    let query = std.bytes.Bytes.from_vec(wire.to_vec())
+    query.set(0, id[0])
+    query.set(1, id[1])
+    Exchange.send(addr, move query, echo, [], mut poller, token)
+}
+
+/// Sends the DNSCrypt query `packet`, made by `Dnscrypt.seal`; the answer is opened with `key`.
+pub fn Exchange.start_sealed(addr: std.sys.SocketAddr, move packet: std.bytes.Bytes, key: [u8], mut poller: std.sys.Poller, token: u64) -> Option<Exchange> needs { std.sys.Net, std.sys.Poll } {
+    Exchange.send(addr, move packet, 0, key.to_vec(), mut poller, token)
+}
+
+priv fn Exchange.send(addr: std.sys.SocketAddr, move query: std.bytes.Bytes, echo: u64, move key: Vec<u8>, mut poller: std.sys.Poller, token: u64) -> Option<Exchange> needs { std.sys.Net, std.sys.Poll } {
+    let .Ok(fd) = try udp_socket(addr, mut poller, token) else { return .None }
+    let x = Exchange { fd: move fd, addr, token, query: move query, echo, key: move key, tcp: false, connecting: false, tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }
+    // shortcut: a lost datagram is not sent again (the server asks the next upstream, the client asks again), resend once if single plain upstreams lose queries
+    if (try std.sys.Net.send_to(x.fd, addr, x.query)) is .Err(_) {
+        x.close(mut poller)
+        return .None
+    }
+    .Some(move x)
+}
+
+pub fn Exchange.close(move x: Exchange, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let Exchange { fd, .. } = move x
+    let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// The DNS message in `resp` when it answers the query: a response with the id and the question
+/// of a plain query, or what the key of a DNSCrypt query opens.
+priv fn Exchange.opened(x: Exchange, resp: [u8]) -> Option<std.bytes.Bytes> {
+    if !x.key.is_empty() { return dnscrypt_open(x.key, x.query, resp) }
+    let mine = resp.len() >= x.echo && resp[0] == x.query.byte(0) && resp[1] == x.query.byte(1) && (resp[2] & 0x80) != 0
+        && resp[4] == 0 && resp[5] == 1 && resp[12..x.echo].eq(x.query.view_of()[12..x.echo])
+    if mine { .Some(std.bytes.Bytes.from_vec(resp.to_vec())) } else { .None }
+}
+
+priv fn answer_of(move body: std.bytes.Bytes) -> Exchanged {
+    body.set(0, 0)
+    body.set(1, 0)
+    .Answer(move body)
+}
+
+/// Handles an event of the socket. `buf` is scratch for one datagram.
+pub fn Exchange.step(mut x: Exchange, ev: std.sys.PollEvent, mut poller: std.sys.Poller, mut buf: std.bytes.Bytes) -> Exchanged needs { std.sys.Net, std.sys.Poll } {
+    if x.tcp { return x.step_tcp(ev, mut poller) }
+    for _ in 0..MAX_BATCH {
+        buf.clear()
+        let info = std.sys.Net.recv_from(x.fd, mut buf, UDP_ANSWER_MAX) catch {
+            // An oversized datagram is dropped and the next one read.
+            std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.WouldBlock { break } else { continue },
+        }
+        // Anything else on this port is a stray or a forged answer.
+        if info.addr != x.addr { continue }
+        let .Some(body) = x.opened(buf.view_of()[0..info.len]) else { continue }
+        if (body.byte(2) & 0x02) == 0 { return answer_of(move body) }
+        return if x.to_tcp(mut poller) { x.step_tcp(ev, mut poller) } else { .Failed }
+    }
+    .Waiting
+}
+
+/// Replaces the UDP socket with a TCP connection to the same server; the connect does not block.
+priv fn Exchange.to_tcp(mut x: Exchange, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let started = std.sys.Net.connect_start(x.addr) catch { _ => return false }
+    let fd = match move started {
+        .Connected { fd } => fd,
+        .InProgress { fd } => {
+            x.connecting = true
+            fd
+        }
+    }
+    let old = std.mem.replace(mut x.fd, move fd)
+    let _ = try std.sys.Poll.deregister_fd(mut poller, old.borrow())
+    std.sys.Net.close_quiet(move old)
+    x.tcp = true
+    x.tx.push_u16_be(x.query.len().to_u16())
+    x.tx.push_bytes(x.query)
+    let both = std.sys.Interest.of(.Readable).with(.Writable)
+    (try std.sys.Net.set_nonblocking(x.fd, true)) is .Ok(_) && (try std.sys.Poll.register_fd(mut poller, x.fd.borrow(), std.sys.Token { raw: x.token }, both)) is .Ok(_)
+}
+
+priv fn Exchange.step_tcp(mut x: Exchange, ev: std.sys.PollEvent, mut poller: std.sys.Poller) -> Exchanged needs { std.sys.Net, std.sys.Poll } {
+    if x.connecting {
+        if !(ev.writable || ev.error || ev.hangup) { return .Waiting }
+        if (try std.sys.Net.connect_finish(x.fd)) is .Err(_) { return .Failed }
+        x.connecting = false
+    }
+    if !x.tx.is_empty() {
+        let n = std.sys.Net.send_from(x.fd, x.tx, 0) catch {
+            std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.WouldBlock { 0 } else { return .Failed },
+        }
+        x.tx.consume(n)
+        if x.tx.is_empty() {
+            let _ = try std.sys.Poll.modify_fd(mut poller, x.fd.borrow(), std.sys.Token { raw: x.token }, std.sys.Interest.of(.Readable))
+        }
+    }
+    let got = try std.sys.Net.recv_upto(x.fd, mut x.rx, 65_537 - x.rx.len())
+    match got {
+        .Ok(n) => { if n == 0 { return .Failed } }
+        .Err(e) => { if !(e.kind is std.sys.IoKind.WouldBlock) { return .Failed } }
+    }
+    if x.rx.len() < 2 { return .Waiting }
+    let len = (x.rx.byte(0).to_u64() << 8) | x.rx.byte(1).to_u64()
+    if x.rx.len() < 2 + len { return .Waiting }
+    let .Some(body) = x.opened(x.rx.view_of()[2..2 + len]) else { return .Failed }
+    answer_of(move body)
+}
+
+priv linear struct UdpQuery {
+    id: u64,
+    slot: u64,
+    sent: u64,
+    x: Exchange,
+}
+
+/// Plain DNS: every query is an `Exchange` of its own, at most `LINK_SLOTS` at a time.
+pub linear struct Udp {
+    addr: std.sys.SocketAddr,
+    base: u64,
+    queries: Vec<UdpQuery>,
+    /// Bit i: slot i has a socket.
+    used: u64,
+    next_id: u64,
+    events: Vec<LinkEvent>,
+}
+
+pub fn Udp.open(u: Upstream, base: u64) -> Udp {
+    Udp { addr: u.addr, base, queries: Vec.new_linear(), used: 0, next_id: 0, events: [] }
+}
+
+pub fn Udp.ask(mut l: Udp, wire: [u8], mut io: LinkIo, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let slot = (~l.used).trailing_zeros()
+    if slot >= LINK_SLOTS { return .None }
+    l.add(slot, Exchange.start(l.addr, wire, mut io.poller, l.base + slot), now)
+}
+
+/// The same for a DNSCrypt query, see `Exchange.start_sealed`.
+pub fn Udp.ask_sealed(mut l: Udp, move packet: std.bytes.Bytes, key: [u8], mut io: LinkIo, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll } {
+    let slot = (~l.used).trailing_zeros()
+    if slot >= LINK_SLOTS { return .None }
+    l.add(slot, Exchange.start_sealed(l.addr, move packet, key, mut io.poller, l.base + slot), now)
+}
+
+priv fn Udp.add(mut l: Udp, slot: u64, move started: Option<Exchange>, now: u64) -> Option<u64> {
+    let id = l.next_id
+    l.next_id += 1
+    // Not sent (no route, no socket): a failed request, not a full link.
+    let .Some(x) = move started else {
+        l.events.push(.Failed { id })
+        return .Some(id)
+    }
+    l.used |= 1 << slot
+    l.queries.push_linear(UdpQuery { id, slot, sent: now, x: move x })
+    .Some(id)
+}
+
+/// Closes the socket of query `i`.
+priv fn Udp.drop(mut l: Udp, i: u64, mut io: LinkIo) needs { std.sys.Net, std.sys.Poll } {
+    let .Ok(q) = try l.queries.swap_remove(i) else { return }
+    let UdpQuery { slot, x, .. } = move q
+    l.used &= ~(1 << slot)
+    x.close(mut io.poller)
+}
+
+pub fn Udp.cancel(mut l: Udp, id: u64, mut io: LinkIo) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..l.queries.len_linear() {
+        if l.queries[i].id == id {
+            l.drop(i, mut io)
+            return
+        }
+    }
+}
+
+pub fn Udp.receive(mut l: Udp, slot: u64, ev: std.sys.PollEvent, mut io: LinkIo, _now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..l.queries.len_linear() {
+        if l.queries[i].slot != slot { continue }
+        let id = l.queries[i].id
+        match l.queries[i].x.step(ev, mut io.poller, mut io.buf) {
+            .Waiting => return
+            .Answer(body) => l.events.push(.Answer { id, body: move body })
+            .Failed => l.events.push(.Failed { id })
+        }
+        l.drop(i, mut io)
+        return
+    }
+}
+
+pub fn Udp.flush(mut l: Udp, mut io: LinkIo, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0
+    while i < l.queries.len_linear() {
+        if now < l.queries[i].sent + UDP_WAIT_NS {
+            i += 1
+            continue
+        }
+        l.events.push(.Failed { id: l.queries[i].id })
+        l.drop(i, mut io)
+    }
+}
+
+pub fn Udp.next_expiry(l: Udp) -> u64 {
+    let next = std.u64.MAX
+    for i in 0..l.queries.len_linear() { next = std.num.min(next, l.queries[i].sent + UDP_WAIT_NS) }
+    next
+}
+
+pub fn Udp.next_event(mut l: Udp) -> Option<LinkEvent> {
+    // First in, first out: failed sends of a burst keep the order of their questions.
+    if l.events.is_empty() { return .None }
+    (try l.events.remove(0)).ok()
+}
+
+pub fn Udp.close(move l: Udp, mut io: LinkIo) needs { std.sys.Net, std.sys.Poll } {
+    while l.queries.len_linear() > 0 { l.drop(0, mut io) }
+    let Udp { queries, .. } = move l
+    queries.drain_with { move q => {
+        let UdpQuery { x, .. } = move q
+        let Exchange { fd, .. } = move x
+        std.sys.Net.close_quiet(move fd)
+    } }
+}

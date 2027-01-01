@@ -1,0 +1,265 @@
+namespace hemux
+
+priv const SEC: u64 = 1_000_000_000
+priv const STALE_WINDOW_NS: u64 = 3600 * SEC
+priv const FAILURE_TTL: u32 = 5
+priv const NEGATIVE_MAX_TTL: u32 = 3600
+priv const EVICTION_SAMPLES: u64 = 10
+/// A prefetch may start this much early, so that names due close together share one walk.
+const PREFETCH_AHEAD_NS: u64 = 100_000_000
+priv const PREFETCH_LEAD_NS: u64 = SEC
+
+@derive(Copy, Eq)
+pub enum Fresh {
+    Fresh,
+    /// Past 90% of the TTL: served and refreshed in the background.
+    Near,
+    /// Expired less than an hour ago: served with TTL 1 and refreshed.
+    Stale,
+}
+
+pub struct Entry {
+    pub wire: std.bytes.Bytes,
+    pub at: u64,
+    pub ttl: u32,
+    /// No new refresh before this time, so a failing name is not asked on every hit.
+    pub refresh_after: u64,
+    /// Recent hits: halved at each refresh.
+    pub hits: u64 = 0,
+    /// When a client last got it, or when it was stored.
+    used_at: u64,
+    /// Its signatures were checked: it is never served past its time.
+    pub checked: bool = false,
+}
+
+/// A cached response that can be served.
+@derive(Copy)
+pub struct Hit {
+    pub index: u64,
+    /// Seconds left, at least 1.
+    pub ttl: u32,
+    pub fresh: Fresh,
+}
+
+/// Raw responses by `Query.key`. Times are `std.sys.Clock.now()` nanoseconds.
+pub struct Cache {
+    pub map: std.SecureMap<Vec<u8>, Entry>,
+    max: u64,
+    min_ttl: u32,
+    rng: std.rand.Rng,
+    /// `[cache] prefetch`: hits that make a name worth a refresh before its end; 0 is off.
+    prefetch: u64 = 0,
+    /// No prefetch is due before this time. It may be too early, never too late.
+    pub due: u64 = std.u64.MAX,
+    /// `[cache] serve_stale`: an answer is still served for an hour past its TTL.
+    stale: bool = false,
+}
+
+pub fn Cache.new(max: u64, min_ttl: u32) -> Cache needs { std.sys.Random } fails { std.sys.IoError } {
+    Cache { map: std.SecureMap.new()?, max, min_ttl, rng: std.rand.seeded(max) }
+}
+
+pub fn Cache.find(c: Cache, key: [u8], now: u64) -> Option<Hit> {
+    let index = c.map.index_of_slice_opt(key)?
+    let e = c.map.values_view()[index]
+    // Another thread may have stored it after this one read its clock.
+    let elapsed = now.saturating_sub(e.at)
+    let ttl = e.ttl.to_u64() * SEC
+    let fresh: Fresh = if elapsed < ttl {
+        if elapsed * 10 >= ttl * 9 { .Near } else { .Fresh }
+    } else if c.stale && elapsed < ttl + STALE_WINDOW_NS && cacheable_rcode(e.wire) && !e.checked {
+        .Stale
+    } else {
+        return .None
+    }
+    let left: u64 = if elapsed < ttl { (ttl - elapsed) / SEC } else { 0 }
+    .Some(Hit { index, ttl: std.num.max(left, 1).to_u32(), fresh })
+}
+
+/// Counts a served answer.
+pub fn Cache.hit(mut c: Cache, index: u64, now: u64) {
+    let due = std.u64.MAX
+    let enough = c.prefetch
+    c.map.with_value_mut(index) { e =>
+        e.hits += 1
+        e.used_at = now
+        // Later hits change nothing: the timer knows this entry already.
+        if e.hits == enough { due = e.prefetch_at() }
+    }
+    c.due = std.num.min(c.due, due)
+}
+
+/// Sets `[cache] prefetch`. The next walk finds what is due under the new number.
+pub fn Cache.set_prefetch(mut c: Cache, hits: u64) {
+    c.prefetch = hits
+    c.due = if hits == 0 { std.u64.MAX } else { 0 }
+}
+
+pub fn Cache.set_serve_stale(mut c: Cache, on: bool) { c.stale = on }
+
+/// When 95% of the TTL are over, and at least a second before the end so that the answer is back
+/// in time; for a short TTL never before its half.
+fn Entry.prefetch_at(e: Entry) -> u64 {
+    let ttl = e.ttl.to_u64() * SEC
+    e.at + ttl - std.num.max(ttl / 20, std.num.min(PREFETCH_LEAD_NS, ttl / 2))
+}
+
+/// The keys of at most `max` entries that are due for a prefetch at `now`, each held back until its
+/// TTL ends: one prefetch per answer. Sets `due` to the next time, as if nothing more fits before `retry`.
+pub fn Cache.take_due(mut c: Cache, now: u64, max: u64, retry: u64) -> Vec<Vec<u8>> {
+    let keys: Vec<Vec<u8>> = []
+    let next = std.u64.MAX
+    if c.prefetch == 0 {
+        c.due = next
+        return keys
+    }
+    for i in 0..c.map.len() {
+        let e = c.map.values_view()[i]
+        // A failure is asked again only for a client.
+        if e.hits < c.prefetch || !cacheable_rcode(e.wire) { continue }
+        let end = e.at + e.ttl.to_u64() * SEC
+        let at = std.num.max(e.prefetch_at(), e.refresh_after)
+        // Past its TTL the next client question refreshes it.
+        if at >= end || now >= end { continue }
+        if at > now + PREFETCH_AHEAD_NS {
+            next = std.num.min(next, at)
+        } else if keys.len() >= max {
+            next = std.num.min(next, retry)
+        } else {
+            keys.push(c.map.keys_view()[i].clone())
+            c.map.with_value_mut(i) { held => held.refresh_after = end }
+        }
+    }
+    c.due = next
+    keys
+}
+
+/// Entry `index` is not prefetched until clients ask for it again.
+pub fn Cache.forget_hits(mut c: Cache, index: u64) {
+    c.map.with_value_mut(index) { e => e.hits = 0 }
+}
+
+/// No refresh of entry `index` starts before `until`.
+pub fn Cache.hold_refresh(mut c: Cache, index: u64, until: u64) {
+    c.map.with_value_mut(index) { e => e.refresh_after = until }
+}
+
+/// NOERROR or NXDOMAIN; anything else is a failure and is kept only for a moment.
+priv fn cacheable_rcode(wire: [u8]) -> bool {
+    let rcode = wire[3] & 0x0F
+    rcode == 0 || rcode == 3
+}
+
+/// Stores a response that `scan` accepted. One with TTL 0 or the TC bit is not kept.
+pub fn Cache.put(mut c: Cache, key: [u8], wire: [u8], found: Scan, now: u64) {
+    c.store(key, wire, found, now, 0)
+}
+
+/// As `put` for an answer whose signatures hold for `left` more seconds: `min_ttl` does not
+/// stretch it and it is not served stale.
+pub fn Cache.put_checked(mut c: Cache, key: [u8], wire: [u8], found: Scan, now: u64, left: u32) {
+    c.store(key, wire, found, now, std.num.max(left, 1))
+}
+
+priv fn Cache.store(mut c: Cache, key: [u8], wire: [u8], found: Scan, now: u64, left: u32) {
+    if c.max == 0 { return }
+    // A failure does not push out an answer that can still be served.
+    if !cacheable_rcode(wire) && c.find(key, now) is .Some(hit) && cacheable_rcode(c.map.values_view()[hit.index].wire) { return }
+    let ttl: u32 = if !cacheable_rcode(wire) {
+        FAILURE_TTL
+    } else if found.min_ttl == 0 {
+        0
+    } else if found.soa is .Some(soa) {
+        std.num.min(std.num.min(found.min_ttl, soa), NEGATIVE_MAX_TTL)
+    } else if (wire[3] & 0x0F) == 3 {
+        0
+    } else if found.min_ttl == std.u32.MAX {
+        c.min_ttl
+    } else {
+        std.num.clamp(found.min_ttl, c.min_ttl, MAX_TTL)
+    }
+    let checked = left > 0 && cacheable_rcode(wire)
+    if checked { ttl = std.num.min(ttl, std.num.min(left, if found.min_ttl == std.u32.MAX { left } else { found.min_ttl })) }
+    let known = c.map.index_of_slice_opt(key)
+    if ttl == 0 || (wire[2] & 0x02) != 0 {
+        if known is .Some(_) { let _ = c.map.remove(key.to_vec()) }
+        return
+    }
+    // A refresh keeps half of the hits, so a name nobody asks any more stops being prefetched.
+    let hits: u64 = 0
+    if known is .Some(i) {
+        hits = c.map.values_view()[i].hits / 2
+    } else if c.map.len() >= c.max {
+        c.make_room(now)
+    }
+    let e = Entry { wire: std.bytes.Bytes.from_vec(wire.to_vec()), at: now, ttl, refresh_after: 0, hits, used_at: now, checked }
+    if c.prefetch != 0 && hits >= c.prefetch { c.due = std.num.min(c.due, e.prefetch_at()) }
+    c.map.insert(key.to_vec(), move e)
+}
+
+/// Drops one of a few random entries: one that can never be served again, else the one unused for longest.
+priv fn Cache.make_room(mut c: Cache, now: u64) {
+    let victim: u64 = 0
+    let oldest = std.u64.MAX
+    for _ in 0..EVICTION_SAMPLES {
+        let i = c.rng.below(c.map.len())
+        let e = c.map.values_view()[i]
+        let end = e.at + e.ttl.to_u64() * SEC
+        let dead = now >= end && (!c.stale || e.checked || !cacheable_rcode(e.wire) || now >= end + STALE_WINDOW_NS)
+        let used_at = if dead { 0 } else { e.used_at }
+        if used_at < oldest {
+            oldest = used_at
+            victim = i
+        }
+    }
+    let key = c.map.keys_view()[victim].clone()
+    let _ = c.map.remove(key)
+}
+
+/// The cache in up to 16 parts by key, each behind its own lock, so that the DNS threads seldom wait
+/// for one another. Every part holds an equal share of `[cache] max_entries`.
+pub linear struct Caches {
+    pub parts: Vec<Shared<Mutex<Cache>>>,
+}
+
+pub fn Caches.new(max: u64, min_ttl: u32) -> Caches needs { std.sys.Random } fails { std.sys.IoError } {
+    // A part has room for at least 64 answers: a small cache is one part and fills to the last place.
+    let n: u64 = 1
+    while n < 16 && n * 128 <= max { n *= 2 }
+    let made: Vec<Cache> = []
+    for _ in 0..n { made.push(Cache.new(max / n, min_ttl)?) }
+    let parts: Vec<Shared<Mutex<Cache>>> = Vec.new_linear()
+    for c in made { parts.push_linear(Shared.new_mutex(c.clone())) }
+    Caches { parts: move parts }
+}
+
+pub fn Caches.share(c: Caches) -> Caches {
+    let parts: Vec<Shared<Mutex<Cache>>> = Vec.new_linear()
+    for i in 0..c.parts.len_linear() { parts.push_linear(c.parts[i].share()) }
+    Caches { parts: move parts }
+}
+
+pub fn Caches.release(move c: Caches) {
+    let Caches { parts } = move c
+    parts.drain_with { move p => p.release_mutex() }
+}
+
+/// The part that has `key`.
+pub fn Caches.part(c: Caches, key: [u8]) -> u64 {
+    let n = c.parts.len_linear()
+    if n == 1 { return 0 }
+    // The start of a name tells names apart; who can fill one part could fill one cache as well.
+    let h: u64 = key.len
+    for i in 0..std.num.min(key.len, 12) { h = (h * 31 + key[i].to_u64()) & 0xffff_ffff }
+    (h ^ (h >> 7)) & (n - 1)
+}
+
+/// Runs `f` on every part in turn, each under its lock.
+pub fn Caches.each(c: Caches, f: (mut Cache) -> () from { f }) {
+    for i in 0..c.parts.len_linear() { c.parts[i].with_mutex(f) }
+}
+
+/// Takes over an entry of another cache while there is room, with what is set here.
+pub fn Cache.keep(mut c: Cache, key: [u8], move e: Entry) {
+    if c.map.len() < c.max { c.map.insert(key.to_vec(), move e) }
+}

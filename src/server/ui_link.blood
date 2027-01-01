@@ -1,0 +1,164 @@
+namespace hemux
+
+/// The poller token of the wake-up from the UI thread.
+const TOKEN_WAKE: u64 = 4
+priv const OUTBOX_RETRY_NS: u64 = 10 * MS
+priv const BYE_NS: u64 = 20 * MS
+
+/// The DNS thread's end of the dashboard. It never waits here: a full channel drops records.
+linear struct UiLink {
+    to_ui: std.sync.Channel<ToUi>,
+    /// The extra DNS threads send through shares of this one. It stays: a channel closes with its last sink.
+    feed: std.sync.Sink<ToUi>,
+    from_ui: std.sync.Channel<ToDns>,
+    /// Wakes the UI thread's poller.
+    wake: std.sys.Waker,
+    /// Wakes this thread's poller, which has one wake-up for all the other threads.
+    wake_dns: std.sys.Waker,
+    thread: Vec<std.sys.Thread<u8>>,
+    /// Records not offered yet, how many, and how many were dropped since the last batch that went through.
+    batch: std.bytes.Bytes,
+    records: u64,
+    lost: u64,
+    /// Answers that found the channel full; they go first.
+    outbox: Vec<ToUi>,
+    /// The UI thread is ending: nothing is recorded any more.
+    ending: bool,
+    failed: bool,
+}
+
+/// Starts the UI thread with the dashboard's listener `fd`.
+fn ui_start(move fd: std.os.Fd, cfg: Config, path: str, verbose: bool, mut dns: std.sys.Poller) -> Vec<UiLink> needs { std.sys.Poll, std.sys.Net, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, Assets } {
+    let none: Vec<UiLink> = Vec.new_linear()
+    let .Ok(poller) = try std.sys.Poll.open() else {
+        std.sys.Net.close_quiet(move fd)
+        return none
+    }
+    let .Ok(wake) = try poller.waker(token(UI_WAKE)) else {
+        std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Poll.close(mut poller)
+        return none
+    }
+    let .Ok(wake_dns) = try dns.waker(token(TOKEN_WAKE)) else {
+        wake.release()
+        std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Poll.close(mut poller)
+        return none
+    }
+    let own = wake_dns.share()
+    let to_ui: std.sync.Channel<ToUi> = std.sync.Channel.new(FEED_PLACES)
+    let feed = to_ui.sink()
+    let from_ui: std.sync.Channel<ToDns> = std.sync.Channel.new(FEED_PLACES)
+    let start = UiStart {
+        fd: move fd, poller: move poller, rx: to_ui.with_receiver { r => r.share() }, tx: from_ui.sink(),
+        wake: wake_dns, cfg: cfg.clone(), path: path.clone(), verbose,
+    }
+    let thread: Vec<std.sys.Thread<u8>> = Vec.new_linear()
+    // 256 KB: the deepest path is the edit and parse of the config text.
+    let spawned = std.sys.Thread.spawn(move start, std.sys.Thread.Options { name: .Some("hemux-ui"), stack_bytes: .Some(262_144) }) { move a => ui_run(move a) }
+    match move spawned {
+        .Ok(t) => thread.push_linear(move t)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            arg.close()
+        }
+    }
+    let link = UiLink {
+        to_ui: move to_ui, feed: move feed, from_ui: move from_ui, wake, wake_dns: own, thread: move thread, batch: std.bytes.Bytes.with_capacity(FEED_BATCH + 512),
+        records: 0, lost: 0, outbox: [], ending: false, failed: false,
+    }
+    if link.thread.len_linear() == 0 {
+        link.close()
+        return none
+    }
+    none.push_linear(move link)
+    none
+}
+
+/// Ends the thread, unless it is ending already, and waits for it.
+fn UiLink.close(move l: UiLink) {
+    let UiLink { to_ui, feed, from_ui, wake, wake_dns, thread, .. } = move l
+    wake_dns.release()
+    // A closed channel tells it to stop, also when it waits for room in the other one.
+    to_ui.close()
+    from_ui.close()
+    wake.wake()
+    thread.drain_with { move t => let _ = t.join() }
+    wake.release()
+    feed.release()
+    to_ui.close_drain { move _m => () }
+    from_ui.close_drain { move _m => () }
+}
+
+/// Recording is on: the dashboard runs.
+fn Server.feeds(s: Server) -> bool { s.ui.len_linear() == 1 && !s.ui[0].ending }
+
+/// Sends what waits in the outbox, the oldest first. True when it is empty.
+priv fn Server.outbox(mut s: Server) -> bool {
+    while !s.ui[0].outbox.is_empty() {
+        let m = s.ui[0].outbox.remove(0) catch { _ => break }
+        match s.ui[0].to_ui.try_send(move m) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => {
+                let _ = try s.ui[0].outbox.insert(0, move item)
+                return false
+            }
+            .Err(.Closed { .. }) => ()
+        }
+    }
+    true
+}
+
+/// Offers the open batch to the UI thread and wakes it.
+fn Server.flush(mut s: Server) needs { std.sys.Clock } {
+    if s.ui.len_linear() == 0 || s.ui[0].batch.is_empty() { return }
+    let b = std.mem.replace(mut s.ui[0].batch, std.bytes.Bytes.with_capacity(FEED_BATCH + 512))
+    let n = std.mem.replace(mut s.ui[0].records, 0)
+    // Behind an answer that waits, a batch would come out of order.
+    if s.outbox() && s.ui[0].to_ui.try_send(.Records(move b)) is .Ok(_) {
+        if s.ui[0].lost > 0 {
+            let lost = std.mem.replace(mut s.ui[0].lost, 0)
+            feed_event(mut s.ui[0].batch, wall_ms(), .Other, "$lost records were not counted: the dashboard was busy")
+            s.ui[0].records = 1
+        }
+    } else {
+        s.ui[0].lost += n
+    }
+    s.ui[0].wake.wake()
+}
+
+/// One more record is in the batch.
+fn Server.fed(mut s: Server) needs { std.sys.Clock } {
+    s.ui[0].records += 1
+    if s.ui[0].batch.len() >= FEED_BATCH { s.flush() }
+}
+
+/// Sends `m` after everything recorded so far.
+fn Server.tell(mut s: Server, move m: ToUi) needs { std.sys.Clock } {
+    if s.ui.len_linear() == 0 { return }
+    s.flush()
+    // An answer is never dropped. Few can wait: the UI thread reads them after each round of requests.
+    if !s.outbox() {
+        s.ui[0].outbox.push(move m)
+    } else if s.ui[0].to_ui.try_send(move m) is .Err(.Full { item }) {
+        s.ui[0].outbox.push(move item)
+    }
+    s.ui[0].wake.wake()
+}
+
+/// When the dashboard's end needs a turn, `std.u64.MAX` for never.
+fn Server.ui_timer(s: Server, now: u64) -> u64 {
+    if s.ui.len_linear() == 0 { return std.u64.MAX }
+    if s.ui[0].ending { return now + BYE_NS }
+    if s.ui[0].outbox.is_empty() { std.u64.MAX } else { now + OUTBOX_RETRY_NS }
+}
+
+/// Retries the outbox and lets a finished UI thread go. False: its poller failed and hemux must stop.
+fn Server.ui_turn(mut s: Server) -> bool {
+    if s.ui.len_linear() == 0 { return true }
+    if !s.ui[0].outbox.is_empty() && s.outbox() { s.ui[0].wake.wake() }
+    if !s.ui[0].ending || !s.ui[0].thread[0].is_finished() { return true }
+    let failed = s.ui[0].failed
+    std.mem.replace(mut s.ui, Vec.new_linear()).drain_with { move l => l.close() }
+    !failed
+}

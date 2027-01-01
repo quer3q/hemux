@@ -1,0 +1,32 @@
+name: docker
+# Publishing a release puts its two Linux binaries into the image; a draft does not.
+on:
+  release:
+    types: [released]
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      IMAGE: ghcr.io/${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The binaries of the release
+        run: |
+          mkdir -p image/arm64 image/amd64
+          cd image
+          gh release download "$TAG" --pattern 'hemux-linux-*' --pattern SHA256SUMS
+          grep ' hemux-linux-' SHA256SUMS | sha256sum -c -
+          tar xzf hemux-linux-aarch64.tar.gz --strip-components=1 -C arm64
+          tar xzf hemux-linux-x86_64.tar.gz --strip-components=1 -C amd64
+      - name: Build and push
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx create --use
+          docker buildx build --platform linux/arm64,linux/amd64 -f Dockerfile -t "$IMAGE:$TAG" -t "$IMAGE:latest" --push image

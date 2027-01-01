@@ -1,0 +1,773 @@
+namespace hemux
+
+// Counters and the query log in memory. After `new`, counting allocates only twice: at the first
+// answer of an upstream and at the first client that is not loopback.
+// Every `now` is wall clock time in Unix milliseconds.
+//
+// Time: a query is counted once, in the open 10 s slot. A slot that closes is added to the open slot of
+// the next step and stays in its own ring for its span. So the open slot of a step holds only what
+// closed below it, and a reader adds the open slots of the finer steps (`Rings.read`).
+// Names and clients are kept the same way, in buckets of `NAME_MS`. The text of a name is stored
+// once (`Names`); the buckets hold its number.
+
+/// The spans that pass: 15m, 1h, 1d, 1w, here numbered from 0 (in `/data` from 1). After them
+/// comes everything since the start: one slot and one bucket that never close, filled by the same folding.
+pub const STATS_SPANS: u64 = 4
+pub const SPAN_MS: [u64; 4] = [10_000, 60_000, 900_000, 7_200_000]
+pub const SPAN_SLOTS: [u64; 5] = [90, 60, 96, 84, 1]
+/// The bucket of names and clients of each span, and how many are kept.
+pub const NAME_MS: [u64; 4] = [180_000, 900_000, 10_800_000, 86_400_000]
+pub const NAME_N: [u64; 5] = [5, 4, 8, 7, 1]
+priv const NAME_OFF: [u64; 5] = [0, 5, 9, 17, 24]
+priv const NAME_BUCKETS: u64 = 25
+pub const STATS_QUARTERS: u64 = 672
+pub const STATS_BANDS: u64 = 12
+/// Places of a response time histogram: 4 for each doubling from 64 µs to 8 s.
+/// Per upstream and slot: client queries it answered, of those NXDOMAIN, of those other errors,
+/// its failed requests, then the histogram of its answered requests.
+pub const STATS_UP: u64 = 72
+pub const STATS_TOP: u64 = 100
+pub const STATS_TOP_NAME: u64 = 56
+pub const STATS_UPSTREAMS: u64 = 32
+/// The upstream of a log record or an open answer whose server is not in the config any more.
+pub const GONE: u64 = 255
+pub const STATS_EVENTS: u64 = 32
+pub const STATS_EVENT: u64 = 128
+pub const STATS_LOG: u64 = 128
+/// The record ends with the 16 bytes of the client's address.
+pub const STATS_LOG_NAME: u64 = 93
+pub const STATS_CLIENTS: u64 = 32
+pub const STATS_CLIENT_TOP: u64 = 16
+/// Flag of a stored name that is cut or had bytes replaced, so no rule can be made of it.
+pub const NAME_INEXACT: u8 = 1
+/// Flag of a top entry that may have been asked more often than counted.
+pub const NAME_ESTIMATED: u8 = 2
+
+/// How a query was answered. The order is the number in the log and the binary format.
+@derive(Copy, Eq)
+pub enum Outcome { Cache, Upstream, Blocked, Own, Failed }
+
+/// One client that is not loopback. The address is 128 bits; IPv4 is `::ffff:a.b.c.d`.
+pub struct ClientStats {
+    pub hi: u64,
+    pub lo: u64,
+    pub queries: u32,
+    pub blocked: u32,
+    /// Unix ms of its last query.
+    pub last: u64,
+    pub sites: Top,
+    pub stops: Top,
+}
+
+@derive(Copy, Eq)
+pub enum EventKind { Config, List, Drop, Clock, Other }
+
+/// Rings of slots of `w` counters, one for each step of `SPAN_MS`, and one slot for all time. All rings of a step share
+/// its slot count (`Stats.seq`): the open slot of a ring of `n` slots is number `seq % n`.
+struct Rings {
+    w: u64,
+    n: Vec<u64>,
+    off: Vec<u64>,
+    data: Vec<u32>,
+    /// Where the open 10 s slot starts.
+    open: u64,
+}
+
+/// `quarters` is how many 15 minute slots are kept, `seq` how many 10 s slots were opened so far.
+fn Rings.new(w: u64, quarters: u64, seq: u64) -> Rings {
+    let n: Vec<u64> = [90, 60, quarters, 84, 1]
+    let off: Vec<u64> = []
+    let total: u64 = 0
+    for k in 0..=STATS_SPANS {
+        off.push(total)
+        total += n[k]
+    }
+    Rings { w, n, off, data: Vec.filled(total * w, 0u32), open: (seq % 90) * w }
+}
+
+/// Step `k` moves on by `d` slots: its open slot is added to the open slot of the next step, then
+/// the new slots are cleared. `at` and `next` are the slot counts of the two steps.
+fn Rings.close(mut r: Rings, k: u64, at: u64, next: u64, d: u64) {
+    let n = r.n[k]
+    let from = (r.off[k] + at % n) * r.w
+    let to = (r.off[k + 1] + next % r.n[k + 1]) * r.w
+    for i in 0..r.w { r.data[to + i] = r.data[to + i].saturating_add(r.data[from + i]) }
+    for j in 1..=std.num.min(d, n) {
+        let base = (r.off[k] + (at + j) % n) * r.w
+        for i in 0..r.w { r.data[base + i] = 0 }
+    }
+    if k == 0 { r.open = ((at + d) % n) * r.w }
+}
+
+/// Adds to `acc` the slot of span `k` that is `back` slots before the open one. The open one
+/// gets what is still open in the finer steps too.
+fn Rings.read(r: Rings, k: u64, seq: Vec<u64>, back: u64, mut acc: Vec<u32>) {
+    for j in (if back == 0 { 0 } else { k })..=k {
+        let base = (r.off[j] + (seq[j] + r.n[j] - (if j == k { back } else { 0 })) % r.n[j]) * r.w
+        for i in 0..r.w { acc[i] = acc[i].saturating_add(r.data[base + i]) }
+    }
+}
+
+/// The histogram place of a time: it is known within 9 %. Shorter and longer times count as the ends.
+fn hist_place(us: u64) -> u64 {
+    let v = std.num.clamp(us, 64, 0x7F_FFFF)
+    let e = 63 - std.u64.leading_zeros(v)
+    (e - 6) * 4 + ((v >> (e - 2).to_u32()) & 3)
+}
+
+fn hist_total(h: [u32]) -> u64 {
+    let total: u64 = 0
+    for i in 0..h.len { total += h[i].to_u64() }
+    total
+}
+
+/// The time in µs that `per_cent` of the answers in histogram `h` stayed within; 0 without answers.
+fn hist_quantile(h: [u32], per_cent: u64) -> u32 {
+    let rank = (hist_total(h) * per_cent + 99) / 100
+    let seen: u64 = 0
+    for i in 0..h.len {
+        seen += h[i].to_u64()
+        // The middle of the place.
+        if seen >= rank && seen > 0 { return ((9 + 2 * (i % 4)) << (i / 4 + 3).to_u32()).to_u32() }
+    }
+    0
+}
+
+pub const STATS_NAMES: u64 = 1024
+priv const NO_NAME: u16 = 0xFFFF
+
+/// Every name of the top tables, stored once. `uses` counts the table entries that hold its number:
+/// a place goes to another name only when nothing uses it, so no number ever means another name.
+struct Names {
+    hashes: Vec<u64>,
+    // Per name: length, flags, 56 bytes.
+    text: Vec<u8>,
+    uses: Vec<u16>,
+    // Names with the same low hash bits are a chain from `heads` through `next`.
+    heads: Vec<u16>,
+    next: Vec<u16>,
+    // Where the name stood in the table it was last counted in: saves the search when it is still there.
+    at: Vec<u16>,
+    hand: u64,
+}
+
+fn Names.new() -> Names {
+    Names {
+        hashes: Vec.filled(STATS_NAMES, 0u64),
+        text: Vec.filled(STATS_NAMES * (STATS_TOP_NAME + 2), 0u8),
+        uses: Vec.filled(STATS_NAMES, 0u16),
+        heads: Vec.filled(STATS_NAMES, NO_NAME),
+        next: Vec.filled(STATS_NAMES, NO_NAME),
+        at: Vec.filled(STATS_NAMES, 0u16),
+        hand: 0,
+    }
+}
+
+fn Names.bytes(n: Names) -> u64 { n.hashes.len() * 8 + n.text.len() + (n.uses.len() + n.heads.len() + n.next.len() + n.at.len()) * 2 }
+
+fn Names.find(n: Names, hash: u64) -> Option<u64> {
+    let i = n.heads[hash % STATS_NAMES]
+    while i != NO_NAME {
+        if n.hashes[i.to_u64()] == hash { return .Some(i.to_u64()) }
+        i = n.next[i.to_u64()]
+    }
+    .None
+}
+
+/// A place that nothing uses, now holding `text`; `.None` when all are in use.
+fn Names.take(mut n: Names, hash: u64, text: [u8], inexact: bool) -> Option<u64> {
+    for _ in 0..STATS_NAMES {
+        n.hand = (n.hand + 1) % STATS_NAMES
+        if n.uses[n.hand] != 0 { continue }
+        let i = n.hand
+        let at = i * (STATS_TOP_NAME + 2)
+        if n.text[at] != 0 {
+            // Out of the chain of the name it held.
+            let h = n.hashes[i] % STATS_NAMES
+            if n.heads[h] == i.to_u16() {
+                n.heads[h] = n.next[i]
+            } else {
+                let p = n.heads[h].to_u64()
+                while n.next[p] != i.to_u16() { p = n.next[p].to_u64() }
+                n.next[p] = n.next[i]
+            }
+        }
+        // A long name keeps its end, where the domain is.
+        let cut = if text.len > STATS_TOP_NAME { text.len - STATS_TOP_NAME } else { 0 }
+        n.hashes[i] = hash
+        n.text[at] = (text.len - cut).to_u8()
+        n.text[at + 1] = if inexact || cut > 0 { NAME_INEXACT } else { 0 }
+        n.text.copy_from_slice(at + 2, text, cut, text.len - cut)
+        n.next[i] = n.heads[hash % STATS_NAMES]
+        n.heads[hash % STATS_NAMES] = i.to_u16()
+        return .Some(i)
+    }
+    .None
+}
+
+/// Name `i`: flags and text.
+pub fn Names.entry(n: Names, i: u64) -> (u8, [u8]) {
+    let at = i * (STATS_TOP_NAME + 2)
+    (n.text[at + 1], n.text.view_of()[at + 2..at + 2 + n.text[at].to_u64()])
+}
+
+/// The most asked names by the space-saving method. An entry is the number of a name in `Names`
+/// (or of a client in `Stats.clients`) and four counts: answered by an upstream (or failed), from
+/// the cache, by hemux itself, blocked. `uses` is the use count of what the numbers stand for.
+struct Top {
+    ids: Vec<u16>,
+    // How many more it may have been asked: the count of the entry whose place it took.
+    err: Vec<u32>,
+    counts: Vec<u32>,
+    used: u64,
+}
+
+fn Top.new(size: u64) -> Top {
+    Top { ids: Vec.filled(size, 0u16), err: Vec.filled(size, 0u32), counts: Vec.filled(size * 4, 0u32), used: 0 }
+}
+
+fn Top.bytes(t: Top) -> u64 { t.ids.len() * 6 + t.counts.len() * 4 }
+
+/// NAME_ESTIMATED when entry `i` may have been asked more than its counts say.
+pub fn Top.flag(t: Top, i: u64) -> u8 { if t.err[i] > 0 { NAME_ESTIMATED } else { 0 } }
+
+pub fn Top.total(t: Top, i: u64) -> u32 {
+    t.counts[i * 4].saturating_add(t.counts[i * 4 + 1]).saturating_add(t.counts[i * 4 + 2]).saturating_add(t.counts[i * 4 + 3])
+}
+
+fn Top.find(t: Top, id: u16) -> Option<u64> {
+    for i in 0..t.used {
+        if t.ids[i] == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The least asked entry: by its counts, or `at_most` by what it may have been asked.
+fn Top.least(t: Top, at_most: bool) -> u64 {
+    let least: u64 = 0
+    let low: u32 = std.u32.MAX
+    for i in 0..t.used {
+        let n = if at_most { t.total(i).saturating_add(t.err[i]) } else { t.total(i) }
+        if n < low {
+            least = i
+            low = n
+        }
+    }
+    least
+}
+
+/// Entry `i` becomes `id` with no counts.
+fn Top.put(mut t: Top, i: u64, id: u16, err: u32, mut uses: Vec<u16>) {
+    t.ids[i] = id
+    t.err[i] = err
+    for k in 0..4u64 { t.counts[i * 4 + k] = 0 }
+    uses[id.to_u64()] += 1
+}
+
+/// One more in count `col` of `id`. In a full table a new one takes the place of the least asked,
+/// whose count it keeps apart as what it may have been asked itself: so a name asked often is
+/// always in the table, and the counts never hold another name's queries.
+/// `hint` is where the entry may be; the answer is where it is.
+fn Top.count(mut t: Top, id: u64, col: u64, mut uses: Vec<u16>, hint: u64) -> u64 {
+    let found: Option<u64> = if hint < t.used && t.ids[hint] == id.to_u16() { .Some(hint) } else { t.find(id.to_u16()) }
+    if found is .Some(i) {
+        add(mut t.counts, i * 4 + col, 1)
+        return i
+    }
+    if t.ids.is_empty() { return 0 }
+    let err: u32 = 0
+    let i = t.used
+    if i < t.ids.len() {
+        t.used += 1
+    } else {
+        i = t.least(true)
+        err = t.total(i).saturating_add(t.err[i])
+        uses[t.ids[i].to_u64()] -= 1
+    }
+    t.put(i, id.to_u16(), err, mut uses)
+    t.counts[i * 4 + col] = 1
+    i
+}
+
+/// Adds the entries of `o`. In a full table a new one takes the place of the least asked only
+/// when it was asked more, so the most asked stay.
+fn Top.absorb(mut t: Top, o: Top, mut uses: Vec<u16>) {
+    if t.ids.is_empty() { return }
+    for j in 0..o.used {
+        let i = t.used
+        if t.find(o.ids[j]) is .Some(f) {
+            i = f
+        } else {
+            if i < t.ids.len() {
+                t.used += 1
+            } else {
+                i = t.least(false)
+                if o.total(j) <= t.total(i) { continue }
+                uses[t.ids[i].to_u64()] -= 1
+            }
+            t.put(i, o.ids[j], 0, mut uses)
+        }
+        t.err[i] = t.err[i].saturating_add(o.err[j])
+        for k in 0..4u64 { add(mut t.counts, i * 4 + k, o.counts[j * 4 + k].to_u64()) }
+    }
+}
+
+fn Top.remove(mut t: Top, i: u64, mut uses: Vec<u16>) {
+    uses[t.ids[i].to_u64()] -= 1
+    t.used -= 1
+    t.ids[i] = t.ids[t.used]
+    t.err[i] = t.err[t.used]
+    for k in 0..4u64 { t.counts[i * 4 + k] = t.counts[t.used * 4 + k] }
+}
+
+/// Keeps only the `k` most asked entries.
+fn Top.keep(mut t: Top, k: u64, mut uses: Vec<u16>) {
+    while t.used > k { t.remove(if k == 0 { t.used - 1 } else { t.least(false) }, mut uses) }
+}
+
+/// The entries, most asked first.
+pub fn Top.order(t: Top) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..t.used { order.push(i) }
+    order.sort_by_key { i => 0xFFFF_FFFFu32 - t.total(i) }
+    order
+}
+
+/// The names and clients of one stretch of time. `who` is empty until a client that is not
+/// loopback asks.
+struct Bucket {
+    sites: Top,
+    blocked: Top,
+    who: Top,
+}
+
+fn Bucket.new(names: u64) -> Bucket {
+    Bucket { sites: Top.new(names), blocked: Top.new(names), who: Top.new(0) }
+}
+
+/// Bucket number `seq - back` of span `k` in `Stats.names`.
+fn bucket_at(k: u64, seq: u64, back: u64) -> u64 { NAME_OFF[k] + (seq + NAME_N[k] - back) % NAME_N[k] }
+
+pub struct Stats {
+    pub started: u64,
+    /// The time the slots stand at (`roll`).
+    pub rolled: u64,
+    /// How many slots each step of `SPAN_MS` has opened, and how many buckets each of `NAME_MS`;
+    /// then a 0 for the one of all time.
+    pub seq: Vec<u64>,
+    pub name_seq: Vec<u64>,
+    /// The counters of the closed 10 s slots since the start, as in `counts` but wide enough for bytes.
+    pub total: Vec<u64>,
+    /// Per slot: queries, blocked, cached, own, failed, bytes in, bytes out, cache answers that were NXDOMAIN.
+    pub counts: Rings,
+    /// Per slot: 12 bands for the cache, 12 for upstreams.
+    pub bands: Rings,
+    /// Per upstream, `STATS_UP` counters a slot; made at its first answer.
+    pub hist: Vec<Rings>,
+    pub table: Names,
+    pub names: Vec<Bucket>,
+    /// Use counts of the client places, kept only because `Top` wants them.
+    pub who_uses: Vec<u16>,
+    /// Per upstream since the start: latency in µs (moving average), bytes. Its other numbers are in `hist`.
+    pub ups: Vec<u64>,
+    pub events: Vec<u8>,
+    pub event_count: u64,
+    pub log: Vec<u8>,
+    pub log_size: u64,
+    /// Number of the last logged query; the first one is 1.
+    pub log_seq: u64,
+    /// Records now in the ring.
+    pub log_len: u64,
+    /// At most `STATS_CLIENTS`; empty until a client that is not loopback asks.
+    pub clients: Vec<ClientStats> = [],
+    /// Filled by `sample`, for the page only.
+    pub cpu_permille: u32 = 0,
+    pub cpu_ticks: u64 = 0,
+    pub cpu_at: u64 = 0,
+}
+
+pub fn Stats.new(now: u64, log_size: u64) -> Stats {
+    let size = std.num.min(log_size, 10_000)
+    let names: Vec<Bucket> = []
+    for _ in 0..NAME_BUCKETS { names.push(Bucket.new(STATS_TOP)) }
+    Stats {
+        started: now,
+        rolled: now,
+        seq: Vec.filled(STATS_SPANS + 1, 0u64),
+        name_seq: Vec.filled(STATS_SPANS + 1, 0u64),
+        total: Vec.filled(8, 0u64),
+        counts: Rings.new(8, STATS_QUARTERS, 0),
+        bands: Rings.new(STATS_BANDS * 2, 96, 0),
+        hist: [],
+        table: Names.new(),
+        names,
+        who_uses: Vec.filled(STATS_CLIENTS, 0u16),
+        ups: Vec.filled(STATS_UPSTREAMS * 2, 0u64),
+        events: Vec.filled(STATS_EVENTS * STATS_EVENT, 0u8),
+        event_count: 0,
+        log: Vec.filled(size * STATS_LOG, 0u8),
+        log_size: size,
+        log_seq: 0,
+        log_len: 0,
+    }
+}
+
+/// Everything back to zero. The log stays.
+pub fn Stats.clear(mut s: Stats, now: u64) {
+    let fresh = Stats.new(now, 0)
+    // hemux itself did not start again.
+    fresh.started = s.started
+    fresh.log = std.mem.take(mut s.log)
+    fresh.log_size = s.log_size
+    fresh.log_seq = s.log_seq
+    fresh.log_len = s.log_len
+    let _ = std.mem.replace(mut s, move fresh)
+}
+
+/// Bytes of everything but the log ring.
+pub fn Stats.fixed_bytes(s: Stats) -> u64 {
+    let (counters, bands, hist, names, clients) = s.part_bytes()
+    counters + bands + hist + names + clients + (s.ups.len() + s.total.len()) * 8 + s.events.len()
+}
+
+/// Bytes of the counters, the bands, the histograms of all upstreams, the names and the clients.
+pub fn Stats.part_bytes(s: Stats) -> (u64, u64, u64, u64, u64) {
+    let hist: u64 = 0
+    for h in s.hist { hist += h.data.len() * 4 }
+    let names = s.table.bytes()
+    let clients = s.who_uses.len() * 2
+    for b in s.names {
+        names += b.sites.bytes() + b.blocked.bytes()
+        clients += b.who.bytes()
+    }
+    for c in s.clients { clients += 32 + c.sites.bytes() + c.stops.bytes() }
+    (s.counts.data.len() * 4, s.bands.data.len() * 4, hist, names, clients)
+}
+
+/// A new log size; the newest records are kept.
+pub fn Stats.set_log_size(mut s: Stats, log_size: u64) {
+    let size = std.num.min(log_size, 10_000)
+    if size == s.log_size { return }
+    let ring: Vec<u8> = Vec.filled(size * STATS_LOG, 0u8)
+    let keep = std.num.min(s.log_len, size)
+    for i in 0..keep {
+        let seq = s.log_seq - keep + 1 + i
+        let from = ((seq - 1) % s.log_size) * STATS_LOG
+        ring.copy_from_slice(((seq - 1) % size) * STATS_LOG, s.log.view_of()[from..from + STATS_LOG], 0, STATS_LOG)
+    }
+    s.log = move ring
+    s.log_size = size
+    s.log_len = keep
+}
+
+/// The record of query `seq`, which must be one of the last `log_len`.
+pub fn Stats.log_record(s: Stats, seq: u64) -> [u8] {
+    let at = ((seq - 1) % s.log_size) * STATS_LOG
+    s.log.view_of()[at..at + STATS_LOG]
+}
+
+/// Moves the slots on to `now`; call it before reading. Each step closes at most one slot that
+/// holds anything, so the work does not grow with the gap. A clock that went back closes nothing:
+/// the slots keep their order and go on from the new time.
+pub fn Stats.roll(mut s: Stats, now: u64) {
+    let was = s.rolled
+    if now / 10_000 == was / 10_000 { return }
+    s.rolled = now
+    if now < was { return }
+    for k in 0..STATS_SPANS {
+        let d = std.num.min(now / SPAN_MS[k] - was / SPAN_MS[k], STATS_QUARTERS)
+        if d == 0 { break }
+        if k == 0 {
+            for i in 0..8u64 { s.total[i] += s.counts.data[s.counts.open + i].to_u64() }
+        }
+        s.counts.close(k, s.seq[k], s.seq[k + 1], d)
+        s.bands.close(k, s.seq[k], s.seq[k + 1], d)
+        for u in 0..s.hist.len() { s.hist[u].close(k, s.seq[k], s.seq[k + 1], d) }
+        s.seq[k] += d
+    }
+    for k in 0..STATS_SPANS {
+        let d = std.num.min(now / NAME_MS[k] - was / NAME_MS[k], NAME_N[k])
+        if d == 0 { break }
+        let open = bucket_at(k, s.name_seq[k], 0)
+        let to = bucket_at(k + 1, s.name_seq[k + 1], 0)
+        // Taken out for the time: two items of one list cannot be held at once.
+        let closed = std.mem.replace(mut s.names[open], Bucket.new(0))
+        s.names[to].sites.absorb(closed.sites, mut s.table.uses)
+        s.names[to].blocked.absorb(closed.blocked, mut s.table.uses)
+        s.names[to].who.absorb(closed.who, mut s.who_uses)
+        let _ = std.mem.replace(mut s.names[open], move closed)
+        for j in 1..=d {
+            let b = bucket_at(k, s.name_seq[k] + j, 0)
+            s.names[b].sites.keep(0, mut s.table.uses)
+            s.names[b].blocked.keep(0, mut s.table.uses)
+            s.names[b].who.keep(0, mut s.who_uses)
+        }
+        s.name_seq[k] += d
+    }
+}
+
+/// Makes room in the name table: every table keeps only its most asked half, the long buckets
+/// first, until a sixteenth of the places is free; if that is not enough, a quarter, and so on.
+/// So the leaders of every span stay. The open 3 minute bucket and the one of all time are not touched.
+priv fn Stats.trim(mut s: Stats) {
+    let keep = STATS_TOP / 2
+    while true {
+        for back in 0..=STATS_SPANS {
+            if back == STATS_SPANS {
+                for c in 0..s.clients.len() {
+                    s.clients[c].sites.keep(keep, mut s.table.uses)
+                    s.clients[c].stops.keep(keep, mut s.table.uses)
+                }
+            } else {
+                let k = STATS_SPANS - 1 - back
+                // But for the open 3 minute bucket.
+                let first: u64 = if k == 0 { 1 } else { 0 }
+                for j in first..NAME_N[k] {
+                    let b = bucket_at(k, s.name_seq[k], j)
+                    s.names[b].sites.keep(keep, mut s.table.uses)
+                    s.names[b].blocked.keep(keep, mut s.table.uses)
+                }
+            }
+            let free: u64 = 0
+            for i in 0..STATS_NAMES {
+                if s.table.uses[i] == 0 { free += 1 }
+            }
+            if free >= STATS_NAMES / 16 { return }
+        }
+        if keep == 0 { return }
+        keep /= 2
+    }
+}
+
+/// The number of the name in the table, which gets it now if it is new.
+priv fn Stats.name(mut s: Stats, hash: u64, text: [u8], inexact: bool) -> u64 {
+    if s.table.find(hash) is .Some(i) { return i }
+    if s.table.take(hash, text, inexact) is .Some(i) { return i }
+    s.trim()
+    s.table.take(hash, text, inexact) ?? 0
+}
+
+/// The upstreams have a new order: upstream `i` was `from[i]` before, or is new (`std.u64.MAX`).
+/// Its numbers follow it, those of a removed one are dropped.
+pub fn Stats.remap(mut s: Stats, from: Vec<u64>) {
+    let ups: Vec<u64> = Vec.filled(STATS_UPSTREAMS * 2, 0u64)
+    let hist: Vec<Rings> = []
+    for i in 0..std.num.min(from.len(), STATS_UPSTREAMS) {
+        let old = from[i]
+        if old < STATS_UPSTREAMS {
+            for k in 0..2u64 { ups[i * 2 + k] = s.ups[old * 2 + k] }
+        }
+        hist.push(if old < s.hist.len() { std.mem.replace(mut s.hist[old], Rings.new(0, 0, 0)) } else { Rings.new(STATS_UP, 96, s.seq[0]) })
+    }
+    s.ups = move ups
+    s.hist = move hist
+    for i in 0..s.log_size {
+        let at = i * STATS_LOG
+        // Only a query that an upstream answered names one.
+        if s.log[at + 14] == 1 { s.log[at + 15] = (from.find_index { j => j == s.log[at + 15].to_u64() } ?? GONE).to_u8() }
+    }
+}
+
+/// The slots of span `k` in `names`: its own buckets and the open ones of the finer spans.
+pub fn Stats.span_buckets(s: Stats, k: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for back in 0..NAME_N[k] { out.push(bucket_at(k, s.name_seq[k], back)) }
+    for j in 0..k { out.push(bucket_at(j, s.name_seq[j], 0)) }
+    out
+}
+
+priv fn add(mut v: Vec<u32>, i: u64, by: u64) {
+    v[i] = v[i].saturating_add(std.num.min(by, 0xFFFF_FFFF).to_u32())
+}
+
+priv fn band(took_ns: u64) -> u64 {
+    let us = took_ns / 1000
+    let limits: [u64; 11] = [50, 100, 250, 500, 1000, 2500, 5000, 10_000, 50_000, 100_000, 500_000]
+    for i in 0..11 {
+        if us <= limits[i] { return i }
+    }
+    11
+}
+
+/// Writes wire name `name` as dotted text into `out` and returns (length, inexact).
+/// Bytes that are no printable ASCII, and dots inside a label, become '?'.
+pub fn name_text(name: [u8], mut out: [u8]) -> (u64, bool) {
+    let n: u64 = 0
+    let inexact = false
+    let at: u64 = 0
+    while at < name.len && name[at] != 0 && n < out.len {
+        if n > 0 {
+            out[n] = '.'
+            n += 1
+        }
+        let end = std.num.min(at + 1 + name[at].to_u64(), name.len)
+        for i in at + 1..end {
+            if n >= out.len { break }
+            let c = name[i]
+            if c < 32 || c >= 127 || c == '.' {
+                out[n] = '?'
+                inexact = true
+            } else {
+                out[n] = c
+            }
+            n += 1
+        }
+        at = end
+    }
+    if n == 0 && out.len > 0 {
+        out[0] = '.'
+        n = 1
+    }
+    (n, inexact)
+}
+
+/// One answered client query. `name` is the lowercase wire name, `upstream` counts only for `.Upstream`,
+/// `bytes_in` and `bytes_out` are the DNS messages from and to the client.
+pub fn Stats.query(mut s: Stats, now: u64, name: [u8], qtype: u16, outcome: Outcome, upstream: u64, rcode: u8,
+    took_ns: u64, bytes_in: u64, bytes_out: u64) {
+    s.query_from(now, name, qtype, outcome, upstream, rcode, took_ns, bytes_in, bytes_out, 0, 0)
+}
+
+priv fn local_address(hi: u64, lo: u64) -> bool {
+    hi == 0 && (lo <= 1 || ((lo >> 32) == 0xFFFF && ((lo >> 24) & 255) == 127))
+}
+
+/// The place of client `hi:lo`. A new one takes a free place, or that of the client with the fewest
+/// queries (the older one on a tie): a flood of new addresses cannot push out the busy ones.
+priv fn Stats.client(mut s: Stats, hi: u64, lo: u64) -> u64 {
+    let least: u64 = 0
+    for i in 0..s.clients.len() {
+        if s.clients[i].hi == hi && s.clients[i].lo == lo { return i }
+        if (s.clients[i].queries, s.clients[i].last) < (s.clients[least].queries, s.clients[least].last) { least = i }
+    }
+    if s.clients.is_empty() {
+        for b in 0..s.names.len() { s.names[b].who = Top.new(STATS_CLIENTS) }
+    }
+    if s.clients.len() < STATS_CLIENTS {
+        s.clients.push(ClientStats { hi, lo, queries: 0, blocked: 0, last: 0, sites: Top.new(STATS_CLIENT_TOP), stops: Top.new(STATS_CLIENT_TOP) })
+        return s.clients.len() - 1
+    }
+    s.clients[least].hi = hi
+    s.clients[least].lo = lo
+    s.clients[least].queries = 0
+    s.clients[least].blocked = 0
+    s.clients[least].sites.keep(0, mut s.table.uses)
+    s.clients[least].stops.keep(0, mut s.table.uses)
+    // No bucket may show the new client with the numbers of the old one.
+    for b in 0..s.names.len() {
+        if s.names[b].who.find(least.to_u16()) is .Some(i) { s.names[b].who.remove(i, mut s.who_uses) }
+    }
+    least
+}
+
+/// `query` for the client `hi:lo` (0:0 when unknown).
+pub fn Stats.query_from(mut s: Stats, now: u64, name: [u8], qtype: u16, outcome: Outcome, upstream: u64, rcode: u8,
+    took_ns: u64, bytes_in: u64, bytes_out: u64, hi: u64, lo: u64) {
+    // Checked here too: this is on the way of every query.
+    if now / 10_000 != s.rolled / 10_000 { s.roll(now) }
+    let c = s.counts.open
+    add(mut s.counts.data, c, 1)
+    // The column in the counters, and in the name tables.
+    let (field, col): (u64, u64) = match outcome {
+        .Upstream => (0, 0),
+        .Blocked => (1, 3),
+        .Cache => (2, 1),
+        .Own => (3, 2),
+        .Failed => (4, 0),
+    }
+    if field > 0 { add(mut s.counts.data, c + field, 1) }
+    add(mut s.counts.data, c + 5, bytes_in)
+    add(mut s.counts.data, c + 6, bytes_out)
+    if outcome == .Cache {
+        if rcode == 3 { add(mut s.counts.data, c + 7, 1) }
+        add(mut s.bands.data, s.bands.open + band(took_ns), 1)
+    }
+    if outcome == .Upstream {
+        add(mut s.bands.data, s.bands.open + STATS_BANDS + band(took_ns), 1)
+        if upstream < STATS_UPSTREAMS {
+            while s.hist.len() <= upstream { s.hist.push(Rings.new(STATS_UP, 96, s.seq[0])) }
+            let h = s.hist[upstream].open
+            add(mut s.hist[upstream].data, h, 1)
+            if rcode != 0 { add(mut s.hist[upstream].data, h + (if rcode == 3 { 1 } else { 2 }), 1) }
+        }
+    }
+
+    let text = [0u8; 255]
+    let (n, inexact) = name_text(name, mut text)
+    let hash = std.crypto.siphash13(0x6865_6d75_7800_0003, 0x746f_7000_0004, name)
+    let id = s.name(hash, text[..n], inexact)
+    let b = s.name_seq[0] % NAME_N[0]
+    let hint = s.table.at[id].to_u64()
+    s.table.at[id] = (if outcome == .Blocked {
+        s.names[b].blocked.count(id, col, mut s.table.uses, hint)
+    } else {
+        s.names[b].sites.count(id, col, mut s.table.uses, hint)
+    }).to_u16()
+    if (hi != 0 || lo != 0) && !local_address(hi, lo) {
+        let who = s.client(hi, lo)
+        s.clients[who].queries = s.clients[who].queries.saturating_add(1)
+        s.clients[who].last = now
+        if outcome == .Blocked {
+            s.clients[who].blocked = s.clients[who].blocked.saturating_add(1)
+            let _ = s.clients[who].stops.count(id, col, mut s.table.uses, 0)
+        } else {
+            let _ = s.clients[who].sites.count(id, col, mut s.table.uses, 0)
+        }
+        let _ = s.names[b].who.count(who, col, mut s.who_uses, who)
+    }
+
+    if s.log_size == 0 { return }
+    s.log_seq += 1
+    s.log_len = std.num.min(s.log_len + 1, s.log_size)
+    let at = ((s.log_seq - 1) % s.log_size) * STATS_LOG
+    let cut = if n > STATS_LOG_NAME { n - STATS_LOG_NAME } else { 0 }
+    put_le(mut s.log, at, now, 8)
+    put_le(mut s.log, at + 8, std.num.min(took_ns / 1000, 0xFFFF_FFFF), 4)
+    put_le(mut s.log, at + 12, qtype.to_u64(), 2)
+    s.log[at + 14] = match outcome { .Cache => 0, .Upstream => 1, .Blocked => 2, .Own => 3, .Failed => 4 }
+    s.log[at + 15] = if outcome == .Upstream { std.num.min(upstream, 255).to_u8() } else { 0 }
+    s.log[at + 16] = rcode
+    s.log[at + 17] = if inexact || cut > 0 { NAME_INEXACT } else { 0 }
+    s.log[at + 18] = (n - cut).to_u8()
+    // `text` is zero after the name.
+    s.log.copy_from_slice(at + 19, text, cut, STATS_LOG_NAME)
+    for i in 0..8u64 {
+        s.log[at + 112 + i] = (hi >> ((7 - i).to_u32() * 8)).to_u8()
+        s.log[at + 120 + i] = (lo >> ((7 - i).to_u32() * 8)).to_u8()
+    }
+}
+
+priv fn put_le(mut v: Vec<u8>, at: u64, value: u64, bytes: u64) {
+    for i in 0..bytes { v[at + i] = (value >> (i.to_u32() * 8)).to_u8() }
+}
+
+/// One question to upstream `index` that was answered (`ok`) or failed; `bytes` went both ways.
+/// It is counted in the slot the last `roll` opened: `upstream_at` is for callers that know the time.
+pub fn Stats.upstream(mut s: Stats, index: u64, ok: bool, took_ns: u64, bytes: u64) {
+    if index >= STATS_UPSTREAMS { return }
+    while s.hist.len() <= index { s.hist.push(Rings.new(STATS_UP, 96, s.seq[0])) }
+    let h = s.hist[index].open
+    let us = std.num.min(took_ns / 1000, 0xFFFF_FFFF)
+    add(mut s.hist[index].data, h + (if ok { 4 + hist_place(us) } else { 3 }), 1)
+    let at = index * 2
+    s.ups[at + 1] = s.ups[at + 1].saturating_add(bytes)
+    if ok { s.ups[at] = if s.ups[at] == 0 { us } else { (s.ups[at] * 7 + us) / 8 } }
+}
+
+pub fn Stats.upstream_at(mut s: Stats, now: u64, index: u64, ok: bool, took_ns: u64, bytes: u64) {
+    s.roll(now)
+    s.upstream(index, ok, took_ns, bytes)
+}
+
+/// Something a change in a curve can be matched to. A long text is cut.
+/// Bytes below 32 become '?': the page drops a command that has a NUL byte.
+pub fn Stats.event(mut s: Stats, now: u64, kind: EventKind, text: str) {
+    let at = (s.event_count % STATS_EVENTS) * STATS_EVENT
+    let n = std.num.min(text.len(), STATS_EVENT - 10)
+    while n > 0 && n < text.len() && !text.is_char_boundary(n) { n -= 1 }
+    put_le(mut s.events, at, now, 8)
+    s.events[at + 8] = match kind { .Config => 0, .List => 1, .Drop => 2, .Clock => 3, .Other => 4 }
+    s.events[at + 9] = n.to_u8()
+    for i in 0..STATS_EVENT - 10 { s.events[at + 10 + i] = if i >= n { 0 } else if text.byte(i) < 32 { '?' } else { text.byte(i) } }
+    s.event_count += 1
+}

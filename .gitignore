@@ -1,0 +1,3 @@
+# Local binary and config (it holds the dashboard password)
+/hemux
+/hemux.toml

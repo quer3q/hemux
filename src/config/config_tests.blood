@@ -1,0 +1,103 @@
+namespace hemux
+
+priv fn refused(toml: str) -> bool { (try parse_config(toml)) is .Err(_) }
+
+priv fn warned(warnings: Vec<str>, part: str) -> u64 {
+    let n: u64 = 0
+    for w in warnings {
+        if w.contains(part) { n += 1 }
+    }
+    n
+}
+
+priv fn loaded(toml: str) -> (Config, Vec<str>) {
+    match try parse_config(toml) {
+        .Ok(got) => got,
+        .Err(e) => {
+            dbg(e.msg)
+            assert false
+            loaded(toml)
+        }
+    }
+}
+
+priv const UP: str = "[upstream]\naddress = \"h3://1.1.1.1/dns-query\"\n"
+
+test "the example config loads" {
+    let text = ""
+    provide { std.sys.SystemFs } { text = std.sys.Fs.read_text("hemux.example.toml") catch { _ => "" } }
+    let (cfg, warnings) = loaded(text)
+    assert cfg.primary.len() == 2 && cfg.primary[0].protocol == .H3 && cfg.filter_aaaa && cfg.cache_max == 1000 && cfg.hedge_ms == 200
+    assert cfg.prefetch == 0 && loaded("${UP}[cache]\nprefetch = 3\n").0.prefetch == 3 && !cfg.serve_stale && loaded("${UP}[cache]\nserve_stale = true\n").0.serve_stale && loaded("${UP}[cache]\nprefetch = 0\n").0.prefetch == 0 && refused("${UP}[cache]\nprefetch = 10001\n")
+    assert loaded("${UP}hedge_ms = 0\n").0.hedge_ms == 0 && refused("${UP}hedge_ms = 60001\n")
+    assert cfg.blocklists.len() == 2 && cfg.block.rules() == 1 && cfg.allow.rules() == 1 && cfg.overrides.len() == 1
+    assert cfg.dashboard.enabled && cfg.dashboard.log_size == 500
+}
+
+test "what is refused" {
+    assert refused("")
+    assert !refused("[upstream]\nmode = \"recursive\"\n")
+    assert refused("${UP}[server]\ndns64 = \"64:ff9b::/64\"\n")
+    assert refused("${UP}[server]\ndns64 = \"64:ff9b::/96\"\nfilter_aaaa = true\n")
+    assert !refused("${UP}[server]\ndns64 = \"64:ff9b::/96\"\n")
+    assert refused("${UP}[dashboard]\nenabled = true\nbind_addr = \"192.168.1.1:8054\"\n")
+    assert refused("${UP}[dashboard]\naccent = \"pink\"\n")
+    assert refused("${UP}[lists]\nblocklists = [\"http://a.test/l\"]\n")
+    assert refused("${UP}[lists]\nblocklists = [\"my.txt\"]\n")
+    assert refused("${UP}[lists]\nblocklists = [\"/a\", \"/a\"]\n")
+    assert refused("${UP}[overrides]\n\"a b\" = \"1.2.3.4\"\n")
+    assert refused("${UP}# ${"x".repeat(61_440)}\n")
+}
+
+priv fn up(url: str) -> Upstream {
+    match try parse_upstream(url) {
+        .Ok(u) => u,
+        .Err(e) => {
+            dbg(e.msg)
+            assert false
+            up(url)
+        }
+    }
+}
+
+test "upstream URLs of every scheme" {
+    let a = up("https://dns.example/dns-query#1.2.3.4")
+    assert a.protocol == .Https && a.host == "dns.example" && a.authority == "dns.example" && a.path == "/dns-query"
+    assert a.addr.text() == "1.2.3.4:443"
+    let b = up("h3://[2001:db8::1]:8443/q")
+    assert b.protocol == .H3 && b.host == "2001:db8::1" && b.authority == "[2001:db8::1]:8443"
+    assert up("quic://dns.example#2001:db8::1").addr.port() == 853
+    let d = up("udp://9.9.9.9")
+    assert d.protocol == .Udp && d.addr.text() == "9.9.9.9:53" && d.path == ""
+    // AdGuard DNS unfiltered.
+    let e = up("sdns://AQMAAAAAAAAAEjk0LjE0MC4xNC4xNDA6NTQ0MyC16ETWuDo-PhJo62gfvqcN48X6aNvWiBQdvy7AZrLa-iUyLmRuc2NyeXB0LnVuZmlsdGVyZWQubnMxLmFkZ3VhcmQuY29t")
+    assert e.protocol == .DnsCrypt && e.addr.text() == "94.140.14.140:5443"
+    assert e.stamp is .Some(s) && s.public_key.len() == 32 && s.provider == "2.dnscrypt.unfiltered.ns1.adguard.com"
+    let f = up("odoh://odoh.example/dns-query?ip=1.2.3.4&relay=relay.example/proxy&relay_ip=5.6.7.8")
+    assert f.protocol == .Odoh && f.host == "relay.example" && f.path == "/proxy" && f.addr.text() == "5.6.7.8:443"
+    assert f.target is .Some(t) && t.host == "odoh.example" && t.path == "/dns-query" && t.addr.text() == "1.2.3.4:443"
+    for url in ["tls://1.1.1.1", "h3://dns.example/q", "h3://1.1.1.1", "udp://1.1.1.1/x", "udp://1.1.1.1:0", "h3://2001:db8::1/q",
+        "sdns://AgcAAAAAAAAABzEuMS4xLjEAEmRucy5jbG91ZGZsYXJlLmNvbQovZG5zLXF1ZXJ5", "sdns://AQ", "sdns://!!",
+        "odoh://a.example/q?relay=a.example/p&ip=1.2.3.4&relay_ip=1.2.3.4", "odoh://a.example/q"] {
+        assert (try parse_upstream(url)) is .Err(_)
+    }
+}
+
+test "devices load, with limits and clear errors" {
+    let dev = "[[device]]\nname = \"kids\"\nfrom = [\"192.168.99.50\", \"fd00::/64\"]\nblock = [\"youtube.com\"]\nblocking = false\n"
+    let (cfg, warnings) = loaded("${UP}[front]\nbind_addr = \"x\"\n${dev}colour = 1\n[[device]]\nname = \"tv\"\nfrom = \"10.0.0.0/8\"\nfilter_aaaa = true\n")
+    // `[front]` is not a section of hemux.
+    assert warnings.len() == 2 && warned(warnings, "'front'") == 1 && warned(warnings, "device.colour") == 1
+    assert cfg.devices.len() == 2 && cfg.devices[0].nets.len() == 2 && cfg.devices[0].block.len() == 1 && !cfg.devices[0].blocking
+    assert cfg.devices[0].filter_aaaa is .None && cfg.devices[1].filter_aaaa is .Some(true) && cfg.devices[1].blocking
+    assert cfg.devices[1].nets[0] == (0, 0xFFFF_0A00_0000, std.u64.MAX, 0xFFFF_FFFF_FF00_0000)
+    for bad in ["${dev}${dev}", "[device]\nname = \"a\"\nfrom = \"10.0.0.1\"\n", "[[device]]\nfrom = \"10.0.0.1\"\n", "[[device]]\nname = \"a\"\n",
+        "[[device]]\nname = \"a\"\nfrom = \"10.0.0.1/33\"\n", "[[device]]\nname = \"a\"\nfrom = \"host\"\n", "[[device]]\nname = \"a\\nb\"\nfrom = \"10.0.0.1\"\n",
+        "[[device]]\nname = \"a\"\nfrom = \"10.0.0.1\"\nblock = [\"a*b.com\"]\n", "[[device]]\nname = \"a\"\nfrom = \"10.0.0.1\"\nallow = [\"##x\"]\n",
+        "[[device]]\nname = \"${"n".repeat(33)}\"\nfrom = \"10.0.0.1\"\n"] {
+        assert refused("$UP$bad")
+    }
+    let many = UP.clone()
+    for i in 0..33u64 { many.push("[[device]]\nname = \"d$i\"\nfrom = \"10.0.0.$i\"\n") }
+    assert refused(many)
+}

@@ -1,0 +1,155 @@
+namespace hemux
+
+priv const SINKHOLE_TTL: u32 = 60
+priv const OVERRIDE_TTL: u32 = 300
+
+/// The query order: rules, cache, upstream. An answer that is ready is sent here, before it is
+/// counted. True only for a header-only reply in `out`, which the caller sends.
+fn Server.answer(mut s: Server, pkt: [u8], peer: Peer, now: u64, mut out: std.bytes.Bytes) -> bool needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    // Too short for a header, or a response: no answer, so two servers never talk in a loop.
+    if pkt.len() < 12 || (pkt[2] & 0x80) != 0 { return false }
+    if (pkt[2] & 0x78) != 0 {
+        header_reply(pkt, RCODE_NOTIMP, mut out)
+        return true
+    }
+    let q = parse_query(pkt) catch { _ => {
+        header_reply(pkt, RCODE_FORMERR, mut out)
+        return true
+    } }
+    let outcome = s.decide(q, peer, now, pkt.len(), mut out) ?? return false
+    s.send(peer, out)
+    s.count(q, peer, outcome, 0, now, pkt.len(), out)
+    false
+}
+
+/// How the question is answered now, `.None` when an upstream is asked first.
+priv fn Server.decide(mut s: Server, q: Query, peer: Peer, now: u64, size: u64, mut out: std.bytes.Bytes) -> Option<Outcome> needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let refresh = false
+    // The host of a list must resolve even when a list blocks it.
+    if decide_local(s.cfg, s.list.now[0], s.cache, q, s.asker(peer), peer is .Lists, peer.max_bytes(q), now, mut refresh, mut out) is .Some(outcome) {
+        if refresh { let _ = s.enqueue(q.key.clone(), .None, now) }
+        return .Some(outcome)
+    }
+    if !s.cfg.dns64.is_empty() && q.qtype == TYPE_PTR && dns64_reverse(s.cfg.dns64, q.name()) is .Some(target) {
+        return s.reverse(q, peer, move target, now, size, mut out)
+    }
+    s.upstream(q, peer, q.key.clone(), now, size, mut out)
+}
+
+/// A cached answer to `key` for `q` into `out`, under the name `alias` unless that is empty.
+/// `.Some(true)`: it is near its end and the caller must ask again; nobody else does before `hold`.
+/// With `hold` 0 that is not looked at.
+fn cached_reply(cache: Caches, key: [u8], q: Query, alias: [u8], max: u64, now: u64, hold: u64, mut out: std.bytes.Bytes) -> Option<bool> {
+    with_spin(cache.parts[cache.part(key)]) { c =>
+        match c.find(key, now) {
+            .None => .None,
+            .Some(hit) => {
+                if alias.len == 0 { reply(c.map.values_view()[hit.index].wire, q, hit.ttl, max, mut out) } else { alias_reply(c.map.values_view()[hit.index].wire, q, alias, hit.ttl, max, mut out) }
+                c.hit(hit.index, now)
+                // One refresh per entry at a time, and a pause after one that failed.
+                let due = hold != 0 && hit.fresh != .Fresh && now >= c.map.values_view()[hit.index].refresh_after
+                if due { c.hold_refresh(hit.index, hold) }
+                .Some(due)
+            }
+        }
+    }
+}
+
+/// What the rules and the cache say, for any DNS thread: the answer in `out`, or `.None` when the main
+/// thread must go on (an upstream, or DNS64's reverse names). `from` is the client for the device rules,
+/// `own` a question of hemux itself, which no rule stops. `refresh`: see `cached_reply`.
+fn decide_local(cfg: Config, list: Shared<Blocklist>, cache: Caches, q: Query, from: Option<std.sys.IpAddr>, own: bool, max: u64, now: u64, mut refresh: bool, mut out: std.bytes.Bytes) -> Option<Outcome> {
+    if q.qclass != 1 {
+        local_reply(q, RCODE_NOTIMP, 0, b"", mut out)
+        return .Some(.Own)
+    }
+    let rrs = std.bytes.Bytes.new()
+    if q.qtype == TYPE_ANY {
+        // RFC 8482.
+        push_rr(mut rrs, 13, 3600, b"\x07RFC8482\x00")
+        local_reply(q, 0, 1, rrs, mut out)
+        return .Some(.Own)
+    }
+    let verdict: Verdict = if own { .Pass { filter_aaaa: false } } else { list.with { l => rules_answer(cfg, q.name(), q.qtype, l, from) } }
+    match verdict {
+        .Pass { filter_aaaa } => {
+            if filter_aaaa && q.qtype == TYPE_AAAA {
+                local_reply(q, 0, 0, b"", mut out)
+                return .Some(.Own)
+            }
+        }
+        .Block => {
+            if q.qtype == TYPE_A { push_rr(mut rrs, TYPE_A, SINKHOLE_TTL, b"\x00\x00\x00\x00") }
+            if q.qtype == TYPE_AAAA { push_rr(mut rrs, TYPE_AAAA, SINKHOLE_TTL, [0u8; 16]) }
+            local_reply(q, 0, if rrs.len() > 0 { 1 } else { 0 }, rrs, mut out)
+            return .Some(.Blocked)
+        }
+        .Local { rcode } => {
+            local_reply(q, rcode, 0, b"", mut out)
+            return .Some(.Own)
+        }
+        .Loopback => {
+            if q.qtype == TYPE_A { push_rr(mut rrs, TYPE_A, SINKHOLE_TTL, b"\x7f\x00\x00\x01") }
+            if q.qtype == TYPE_AAAA { push_rr(mut rrs, TYPE_AAAA, SINKHOLE_TTL, b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01") }
+            local_reply(q, 0, if rrs.len() > 0 { 1 } else { 0 }, rrs, mut out)
+            return .Some(.Own)
+        }
+        .Override { index } => {
+            let o = cfg.overrides.view_of()[index..index + 1]
+            let count: u16 = 0
+            if q.qtype == TYPE_A {
+                for ip in o[0].v4 {
+                    let octets = ip.octets()
+                    push_rr(mut rrs, TYPE_A, OVERRIDE_TTL, octets)
+                    count += 1
+                }
+            }
+            if q.qtype == TYPE_AAAA {
+                for ip in o[0].v6 {
+                    let octets = ip.octets()
+                    push_rr(mut rrs, TYPE_AAAA, OVERRIDE_TTL, octets)
+                    count += 1
+                }
+            }
+            local_reply(q, FLAG_AA, count, rrs, mut out)
+            if out.len() > max { local_reply(q, FLAG_AA | FLAG_TC, 0, b"", mut out) }
+            return .Some(.Own)
+        }
+    }
+    if !cfg.dns64.is_empty() && q.qtype == TYPE_PTR && dns64_reverse(cfg.dns64, q.name()) is .Some(_) { return .None }
+    refresh = cached_reply(cache, q.key, q, b"", max, now, now + (cfg.timeout_ms + 5000) * MS, mut out)?
+    .Some(.Cache)
+}
+
+/// Asks the question `key` upstream for `q`; SERVFAIL at once when there is no room for it.
+priv fn Server.upstream(mut s: Server, q: Query, peer: Peer, move key: Vec<u8>, now: u64, size: u64, mut out: std.bytes.Bytes) -> Option<Outcome> needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if s.enqueue(move key, .Some(Waiter { q: q.clone(), peer, at: now, size }), now) { return .None }
+    local_reply(q, RCODE_SERVFAIL, 0, b"", mut out)
+    .Some(.Failed)
+}
+
+/// DNS64: a reverse question for an address inside the prefix is answered from the reverse name
+/// `target` of the IPv4 address in it, which goes through the rules, the cache and the upstream.
+priv fn Server.reverse(mut s: Server, q: Query, peer: Peer, move target: Vec<u8>, now: u64, size: u64, mut out: std.bytes.Bytes) -> Option<Outcome> needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let asker = s.asker(peer)
+    match (s.list.read { l => rules_answer(s.cfg, target, q.qtype, l, asker) }) {
+        .Pass { .. } => ()
+        _ => {
+            // Private and blocked addresses have no public name.
+            local_reply(q, RCODE_NXDOMAIN, 0, b"", mut out)
+            return .Some(.Own)
+        }
+    }
+    let key = target.clone()
+    key.push_bytes(q.key.view_of()[q.key.len() - 5..])
+    if cached_reply(s.cache, key, q, target, peer.max_bytes(q), now, 0, mut out) is .Some(_) { return .Some(.Cache) }
+    s.upstream(q, peer, move key, now, size, mut out)
+}
+
+/// The largest answer this client takes.
+fn Peer.max_bytes(p: Peer, q: Query) -> u64 {
+    match p {
+        .Udp(_) => q.udp_max,
+        _ => 65_535,
+    }
+}

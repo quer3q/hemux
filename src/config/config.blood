@@ -1,0 +1,448 @@
+namespace hemux
+
+@derive(Copy, Eq)
+pub enum Protocol { H3, Https, Quic, Udp, DnsCrypt, Odoh, Recursive }
+
+/// One server of the config. `addr` is where packets go; for ODoH that is the relay.
+pub struct Upstream {
+    /// As written in the config; names the upstream in the log and the dashboard.
+    pub url: str,
+    pub protocol: Protocol,
+    pub addr: std.sys.SocketAddr,
+    /// The IP address or name the certificate must be valid for.
+    pub host: str,
+    /// The Host header: `host` with the port when it is not 443.
+    pub authority: str,
+    pub path: str,
+    pub stamp: Option<Stamp> = .None,
+    pub target: Option<OdohTarget> = .None,
+}
+
+/// The DNSCrypt part of an `sdns://` upstream.
+pub struct Stamp {
+    pub public_key: Vec<u8>,
+    pub provider: str,
+}
+
+/// Where an ODoH relay sends the query; the keys are fetched from `addr` directly.
+pub struct OdohTarget {
+    pub addr: std.sys.SocketAddr,
+    pub host: str,
+    pub authority: str,
+    pub path: str,
+}
+
+/// An answer from `[overrides]`. `name` is lowercase wire format; `wildcard` matches subdomains only.
+pub struct Override {
+    pub name: std.bytes.Bytes,
+    pub wildcard: bool,
+    pub v4: Vec<std.sys.Ipv4Addr>,
+    pub v6: Vec<std.sys.Ipv6Addr>,
+}
+
+@derive(Copy, Eq)
+pub enum Mode { Forward, Recursive }
+
+pub struct DashboardConfig {
+    pub enabled: bool = false,
+    pub bind: Option<std.sys.SocketAddr> = .None,
+    pub password: str = "",
+    pub log_size: u64 = 500,
+    pub theme: str = "dark",
+    pub accent: str = "abyss",
+    /// Read by the page only: names hemux answers itself are in its pictures and top lists too.
+    pub show_local: bool = false,
+    pub menu_collapsed: bool = false,
+}
+
+/// One `[[device]]`. Addresses are 128 bits; IPv4 is `::ffff:a.b.c.d`.
+pub struct Device {
+    pub name: str,
+    /// Address and mask of each `from` entry, as (hi, lo, mask hi, mask lo).
+    pub nets: Vec<(u64, u64, u64, u64)>,
+    /// Sorted name hashes, as in `Blocklist`.
+    pub block: Vec<u64>,
+    pub allow: Vec<u64>,
+    /// False: `[lists]` does not apply to this device.
+    pub blocking: bool,
+    /// `.None`: the general `filter_aaaa`.
+    pub filter_aaaa: Option<bool>,
+}
+
+pub struct Config {
+    pub bind: std.sys.SocketAddr,
+    pub data_dir: str = ".",
+    pub filter_aaaa: bool = false,
+    /// The 12 bytes of a /96 prefix, or empty when DNS64 is off.
+    pub dns64: Vec<u8> = [],
+    /// Client queries per second, all clients together; more are dropped unanswered. 0 turns that off.
+    pub rate_limit: u64 = 100,
+    pub mode: Mode = .Forward,
+    pub primary: Vec<Upstream> = [],
+    pub fallback: Vec<Upstream> = [],
+    pub timeout_ms: u64 = 4000,
+    /// With no answer after this long the next upstream is asked too; 0 turns that off.
+    pub hedge_ms: u64 = 200,
+    pub dnssec: bool = false,
+    pub cache_max: u64 = 1000,
+    pub min_ttl: u32 = 0,
+    /// A name with this many recent hits is asked again shortly before its answer ends; 0 turns that off.
+    pub prefetch: u64 = 0,
+    /// An answer is still served for an hour past its TTL while it is asked again.
+    pub serve_stale: bool = false,
+    pub blocking: bool = true,
+    pub refresh_hours: u64 = 168,
+    pub dashboard: DashboardConfig = DashboardConfig {},
+    /// https links and absolute paths, in file order.
+    pub blocklists: Vec<str> = [],
+    pub block: Blocklist = Blocklist.empty(),
+    pub allow: Blocklist = Blocklist.empty(),
+    pub overrides: Vec<Override> = [],
+    /// In file order: the first whose `from` has the client decides.
+    pub devices: Vec<Device> = [],
+}
+
+/// Why a config was refused.
+pub struct ConfigError {
+    pub msg: str,
+}
+
+priv const MAX_FILE: u64 = 61_440
+priv const MAX_UPSTREAMS: u64 = 32
+pub const MAX_DEVICES: u64 = 32
+priv const MAX_DEVICE_NETS: u64 = 16
+priv const MAX_DEVICE_NAME: u64 = 32
+
+/// Reads the config; the second value is a list of warnings for what hemux does not know or use.
+pub fn load_config(path: str) -> (Config, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ConfigError } {
+    if std.sys.Fs.stat(path)?.len > MAX_FILE { fail ConfigError { msg: "the config file must be at most 60 KB" } }
+    let text = std.sys.Fs.read_text(path)?
+    parse_config(text)?
+}
+
+fn parse_config(text: str) -> (Config, Vec<str>) fails { ConfigError } {
+    if text.len() > MAX_FILE { fail ConfigError { msg: "the config file must be at most 60 KB" } }
+    let doc = try { toml.parse(text)? } catch {
+        toml.Error { line, col, msg, .. } => fail ConfigError { msg: "line $line, column $col: $msg" },
+    }
+    let warnings: Vec<str> = []
+    warn_unknown(doc, mut warnings)
+    let server = cfg_table(doc, "server")?
+    let upstream = cfg_table(doc, "upstream")?
+    let cache = cfg_table(doc, "cache")?
+    let blocking = cfg_table(doc, "blocking")?
+    let lists = cfg_table(doc, "lists")?
+    let bind = cfg_addr(server, "server.bind_addr", "0.0.0.0:53")?
+    let cfg = Config { bind }
+    cfg.filter_aaaa = cfg_bool(server, "filter_aaaa", false)?
+    cfg.data_dir = cfg_str(server, "data_dir", ".")?
+    cfg.dns64 = cfg_dns64(cfg_str(server, "dns64", "")?)?
+    cfg.rate_limit = cfg_int(server, "rate_limit", cfg.rate_limit, 10_000_000)?
+    if cfg.filter_aaaa && !cfg.dns64.is_empty() { fail ConfigError { msg: "server.dns64 needs filter_aaaa = false" } }
+    let mode = cfg_str(upstream, "mode", "forward")?
+    cfg.mode = if mode == "forward" { .Forward } else if mode == "recursive" { .Recursive } else {
+        fail ConfigError { msg: "upstream.mode must be \"forward\" or \"recursive\", got '$mode'" }
+    }
+    cfg.primary = cfg_upstreams(upstream, "address")?
+    cfg.fallback = cfg_upstreams(upstream, "fallback")?
+    if cfg.mode == .Forward && cfg.primary.is_empty() { fail ConfigError { msg: "upstream.address is required in forward mode" } }
+    if cfg.primary.len() + cfg.fallback.len() > MAX_UPSTREAMS { fail ConfigError { msg: "at most $MAX_UPSTREAMS upstreams" } }
+    cfg.timeout_ms = cfg_int(upstream, "timeout_ms", cfg.timeout_ms, 600_000)?
+    if cfg.timeout_ms < 100 { fail ConfigError { msg: "upstream.timeout_ms must be at least 100" } }
+    cfg.hedge_ms = cfg_int(upstream, "hedge_ms", cfg.hedge_ms, 60_000)?
+    cfg.dnssec = cfg_bool(upstream, "dnssec", false)?
+    cfg.cache_max = cfg_int(cache, "max_entries", cfg.cache_max, 10_000_000)?
+    cfg.min_ttl = cfg_u32(cache, "min_ttl", 0)?
+    cfg.prefetch = cfg_int(cache, "prefetch", cfg.prefetch, 10_000)?
+    cfg.serve_stale = cfg_bool(cache, "serve_stale", false)?
+    if cfg.min_ttl > MAX_TTL { fail ConfigError { msg: "cache.min_ttl must be at most $MAX_TTL" } }
+    cfg.blocking = cfg_bool(blocking, "enabled", true)?
+    cfg.refresh_hours = cfg_int(blocking, "refresh_hours", cfg.refresh_hours, 87_600)?
+    if cfg.refresh_hours == 0 { fail ConfigError { msg: "blocking.refresh_hours must be at least 1" } }
+    cfg.dashboard = cfg_dashboard(cfg_table(doc, "dashboard")?)?
+    cfg.blocklists = cfg_blocklists(lists)?
+    cfg.block = cfg_rules(lists, "block", false, mut warnings)?
+    cfg.allow = cfg_rules(lists, "allow", true, mut warnings)?
+    cfg.overrides = cfg_overrides(cfg_table(doc, "overrides")?)?
+    cfg.devices = cfg_devices(doc)?
+    (move cfg, move warnings)
+}
+
+priv fn known_keys(section: str) -> Option<Vec<str>> {
+    if section == "server" { return .Some(["bind_addr", "data_dir", "filter_aaaa", "dns64", "rate_limit"]) }
+    if section == "upstream" { return .Some(["mode", "address", "fallback", "timeout_ms", "hedge_ms", "dnssec"]) }
+    if section == "cache" { return .Some(["max_entries", "min_ttl", "prefetch", "serve_stale"]) }
+    if section == "blocking" { return .Some(["enabled", "refresh_hours"]) }
+    if section == "dashboard" { return .Some(["enabled", "bind_addr", "password", "log_size", "theme", "accent", "show_local", "menu_collapsed"]) }
+    if section == "lists" { return .Some(["blocklists", "block", "allow"]) }
+    if section == "device" { return .Some(["name", "from", "block", "allow", "blocking", "filter_aaaa"]) }
+    .None
+}
+
+priv fn warn_unknown(doc: toml.Value, mut warnings: Vec<str>) {
+    let .Table { entries } = doc else { return }
+    for section in entries {
+        if section.key == "overrides" { continue }
+        if section.key == "zones" {
+            warnings.push("[[zones]] is not used: put names in [lists] block or allow, addresses in [overrides]")
+            continue
+        }
+        let .Some(known) = known_keys(section.key) else {
+            warnings.push("unknown section or key '${section.key}', ignored")
+            continue
+        }
+        // `[[device]]` is a list of tables.
+        let tables: Vec<toml.Value> = if section.value is .Array(items) { items.clone() } else { [section.value.clone()] }
+        for t in tables {
+            let .Table { entries: keys } = t else { continue }
+            for k in keys {
+                if section.key == "blocking" && k.key == "lists" {
+                    warnings.push("blocking.lists is not used: put https links or file paths in [lists] blocklists")
+                } else if !known.contains(k.key) {
+                    warnings.push("unknown key '${section.key}.${k.key}', ignored")
+                }
+            }
+        }
+    }
+}
+
+fn cfg_table(doc: toml.Value, key: str) -> toml.Value fails { ConfigError } {
+    let .Some(v) = doc.get(key) else { return toml.Value.Table { entries: [] } }
+    if v is .Table { .. } { return v }
+    fail ConfigError { msg: "$key must be a table" }
+}
+
+fn cfg_str(t: toml.Value, key: str, fallback: str) -> str fails { ConfigError } {
+    let .Some(v) = t.get(key) else { return fallback.clone() }
+    let .Str(s) = v else { fail ConfigError { msg: "$key must be a string" } }
+    s.clone()
+}
+
+fn cfg_bool(t: toml.Value, key: str, fallback: bool) -> bool fails { ConfigError } {
+    let .Some(v) = t.get(key) else { return fallback }
+    let .Bool(b) = v else { fail ConfigError { msg: "$key must be true or false" } }
+    b
+}
+
+fn cfg_int(t: toml.Value, key: str, fallback: u64, max: u64) -> u64 fails { ConfigError } {
+    let .Some(v) = t.get(key) else { return fallback }
+    let .Int(n) = v else { fail ConfigError { msg: "$key must be a whole number" } }
+    if n < 0 || n.to_u64() > max { fail ConfigError { msg: "$key must be between 0 and $max" } }
+    n.to_u64()
+}
+
+fn cfg_u32(t: toml.Value, key: str, fallback: u64) -> u32 fails { ConfigError } {
+    let n = cfg_int(t, key, fallback, 4_294_967_295)?
+    n.to_u32()
+}
+
+/// A string or an array of strings; a missing key is an empty list.
+fn cfg_strings(t: toml.Value, key: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let .Some(v) = t.get(key) else { return out }
+    if v is .Str(s) {
+        out.push(s.clone())
+        return out
+    }
+    let .Array(items) = v else { fail ConfigError { msg: "$key must be a string or an array of strings" } }
+    for item in items {
+        let .Str(s) = item else { fail ConfigError { msg: "$key must hold only strings" } }
+        out.push(s.clone())
+    }
+    out
+}
+
+fn cfg_upstreams(t: toml.Value, key: str) -> Vec<Upstream> fails { ConfigError } {
+    let out: Vec<Upstream> = []
+    for url in cfg_strings(t, key)? { out.push(parse_upstream(url)?) }
+    out
+}
+
+priv fn cfg_addr(t: toml.Value, name: str, fallback: str) -> std.sys.SocketAddr fails { ConfigError } {
+    let text = cfg_str(t, "bind_addr", fallback)?
+    let addr = try { std.sys.SocketAddr.parse(text)? } catch {
+        _ => fail ConfigError { msg: "$name must be one ip:port, got '$text'" },
+    }
+    addr
+}
+
+/// The first 12 bytes of a `/96` prefix, empty for "".
+priv fn cfg_dns64(text: str) -> Vec<u8> fails { ConfigError } {
+    let out: Vec<u8> = []
+    if text.is_empty() { return out }
+    if !text.ends_with("/96") {
+        fail ConfigError { msg: "server.dns64 must be a /96 prefix such as \"64:ff9b::/96\", other lengths are not supported" }
+    }
+    let address: str = text[..text.len() - 3].clone()
+    let ip = try { std.sys.Ipv6Addr.parse(address)? } catch {
+        _ => fail ConfigError { msg: "server.dns64: '$address' is not an IPv6 address" },
+    }
+    if (ip.lo & 0xFFFF_FFFF) != 0 { fail ConfigError { msg: "server.dns64: the last 32 bits of the prefix must be zero" } }
+    let octets = ip.octets()
+    for i in 0..12u64 { out.push(octets[i]) }
+    out
+}
+
+priv fn cfg_dashboard(t: toml.Value) -> DashboardConfig fails { ConfigError } {
+    let d = DashboardConfig {}
+    d.enabled = cfg_bool(t, "enabled", false)?
+    let bind = cfg_addr(t, "dashboard.bind_addr", "127.0.0.1:8054")?
+    d.password = cfg_str(t, "password", "")?
+    d.log_size = cfg_int(t, "log_size", d.log_size, 10_000)?
+    d.theme = cfg_str(t, "theme", d.theme)?
+    d.accent = cfg_str(t, "accent", d.accent)?
+    d.show_local = cfg_bool(t, "show_local", d.show_local)?
+    d.menu_collapsed = cfg_bool(t, "menu_collapsed", d.menu_collapsed)?
+    let themes: Vec<str> = ["dark", "light", "auto"]
+    if !themes.contains(d.theme) { fail ConfigError { msg: "dashboard.theme must be dark, light or auto" } }
+    let accents: Vec<str> = ["abyss", "ember", "moss", "cobalt", "dusk", "rose", "sand", "volt", "mono"]
+    if !accents.contains(d.accent) {
+        fail ConfigError { msg: "dashboard.accent must be abyss, ember, moss, cobalt, dusk, rose, sand, volt or mono" }
+    }
+    let loopback = match bind.ip() {
+        .V4(ip) => (ip.bits() >> 24) == 127,
+        .V6(ip) => ip.hi == 0 && ip.lo == 1,
+    }
+    if d.enabled && !loopback && d.password.is_empty() {
+        fail ConfigError { msg: "dashboard.password is required when dashboard.bind_addr is not a loopback address" }
+    }
+    d.bind = .Some(bind)
+    d
+}
+
+priv fn cfg_blocklists(t: toml.Value) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    for entry in cfg_strings(t, "blocklists")? {
+        if !(entry.starts_with("https://") && entry.len() > 8) && !entry.starts_with("/") {
+            fail ConfigError { msg: "lists.blocklists: '$entry' must be an https:// link or an absolute path" }
+        }
+        if out.contains(entry) { fail ConfigError { msg: "lists.blocklists: '$entry' is listed twice" } }
+        out.push(entry.clone())
+    }
+    out
+}
+
+/// An address as 128 bits; IPv4 becomes `::ffff:a.b.c.d`.
+pub fn ip_bits(ip: std.sys.IpAddr) -> (u64, u64) {
+    match ip {
+        .V4(v4) => (0, 0xFFFF_0000_0000 | v4.bits().to_u64()),
+        .V6(v6) => (v6.hi, v6.lo),
+    }
+}
+
+/// `1.2.3.4`, `fd00::1` or either with `/prefix`.
+priv fn cfg_net(text: str, device: str) -> (u64, u64, u64, u64) fails { ConfigError } {
+    let parts = text.split("/")
+    let parsed: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(parts[0])
+    let .Some(ip) = parsed else { fail ConfigError { msg: "device '$device': from has '$text', which is not an address or a network" } }
+    let width: u64 = if ip is .V4(_) { 32 } else { 128 }
+    let prefix = if parts.len() == 1 { width } else { std.num.parse_u64(parts[1]) catch { _ => 999 } }
+    if parts.len() > 2 || prefix > width { fail ConfigError { msg: "device '$device': from has '$text', which is not an address or a network" } }
+    let bits = prefix + 128 - width
+    let mask_hi: u64 = if bits >= 64 { std.u64.MAX } else if bits == 0 { 0 } else { std.u64.MAX << (64 - bits).to_u32() }
+    let mask_lo: u64 = if bits <= 64 { 0 } else if bits == 128 { std.u64.MAX } else { std.u64.MAX << (128 - bits).to_u32() }
+    let (hi, lo) = ip_bits(ip)
+    (hi & mask_hi, lo & mask_lo, mask_hi, mask_lo)
+}
+
+/// The `[[device]]` tables, in file order.
+priv fn cfg_devices(doc: toml.Value) -> Vec<Device> fails { ConfigError } {
+    let out: Vec<Device> = []
+    let .Some(v) = doc.get("device") else { return out }
+    let .Array(items) = v else { fail ConfigError { msg: "a device is written as [[device]], with two brackets" } }
+    if items.len() > MAX_DEVICES { fail ConfigError { msg: "at most $MAX_DEVICES devices" } }
+    for t in items {
+        if !(t is .Table { .. }) { fail ConfigError { msg: "a device is written as [[device]], with two brackets" } }
+        let name = cfg_str(t, "name", "")?
+        let odd = false
+        for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { odd = true } }
+        if name.trim() != name || name.is_empty() || name.len() > MAX_DEVICE_NAME || odd {
+            fail ConfigError { msg: "device '$name': name must be 1 to $MAX_DEVICE_NAME bytes of plain text" }
+        }
+        if (out.any { d => d.name == name }) { fail ConfigError { msg: "device '$name' is there twice" } }
+        let nets: Vec<(u64, u64, u64, u64)> = []
+        for text in cfg_strings(t, "from")? { nets.push(cfg_net(text, name)?) }
+        if nets.is_empty() || nets.len() > MAX_DEVICE_NETS { fail ConfigError { msg: "device '$name': from needs 1 to $MAX_DEVICE_NETS addresses or networks" } }
+        let block = cfg_device_rules(t, "block", false, name)?
+        let allow = cfg_device_rules(t, "allow", true, name)?
+        let filter_aaaa: Option<bool> = if t.get("filter_aaaa") is .Some(_) { .Some(cfg_bool(t, "filter_aaaa", false)?) } else { .None }
+        out.push(Device { name, nets, block, allow, blocking: cfg_bool(t, "blocking", true)?, filter_aaaa })
+    }
+    out
+}
+
+/// A device's `block` or `allow` as sorted hashes. An entry that is no plain rule is an error here:
+/// a parent would not notice a warning in the log.
+// shortcut: no patterns (`*` inside a name) per device, they would cost every query of it; add them if someone needs one.
+priv fn cfg_device_rules(t: toml.Value, key: str, allow: bool, device: str) -> Vec<u64> fails { ConfigError } {
+    let warnings: Vec<str> = []
+    let all = cfg_rule_set(t, key, allow, "device '$device': $key", mut warnings)?
+    if all.pattern_count > 0 || !all.exceptions.is_empty() { fail ConfigError { msg: "device '$device': $key cannot hold a pattern with * in it or an exception" } }
+    if !warnings.is_empty() { fail ConfigError { msg: warnings[0].replace(", ignored", "") } }
+    let hashes = std.mem.take(mut all.hashes)
+    hashes.sort_unstable()
+    hashes.dedup()
+    hashes
+}
+
+/// `block` or `allow`, through the same parser as the lists. In `allow`, `@@` is allowed too.
+priv fn cfg_rules(t: toml.Value, key: str, allow: bool, mut warnings: Vec<str>) -> Blocklist fails { ConfigError } {
+    Blocklist.from_rules(cfg_rule_set(t, key, allow, "lists.$key", mut warnings)?)
+}
+
+priv fn cfg_rule_set(t: toml.Value, key: str, allow: bool, what: str, mut warnings: Vec<str>) -> Rules fails { ConfigError } {
+    let all = Rules {}
+    for entry in cfg_strings(t, key)? {
+        let one = Rules {}
+        parse_rule(std.bytes.of_str(entry), mut one)
+        let exception_only = one.hashes.is_empty() && one.pattern_count == 0
+        let usable = one.rules > 0 && one.ignored == 0
+            && (if allow { exception_only || one.exceptions.is_empty() } else { !exception_only })
+        if !usable {
+            warnings.push("$what: '$entry' is not a rule that works here, ignored")
+            continue
+        }
+        for h in one.hashes { all.hashes.push(h) }
+        for h in one.exceptions {
+            if allow { all.hashes.push(h) } else { all.exceptions.push(h) }
+        }
+        // Records are self-delimiting, so sets just join.
+        all.patterns.push_bytes(one.patterns.view_of())
+        all.pattern_count += one.pattern_count
+    }
+    all
+}
+
+priv fn cfg_overrides(t: toml.Value) -> Vec<Override> fails { ConfigError } {
+    let out: Vec<Override> = []
+    let .Table { entries } = t else { return out }
+    for entry in entries {
+        let key: str = entry.key.clone()
+        let wildcard = key.starts_with("*.")
+        let domain: str = if wildcard { key[2..].clone() } else { key.clone() }
+        let wire = [0u8; 256]
+        let n = domain_wire(std.bytes.of_str(domain), mut wire)
+        if n == 0 { fail ConfigError { msg: "overrides: '$key' is not a domain name" } }
+        let name = std.bytes.Bytes.new()
+        name.push_bytes(wire[..n])
+        for o in out {
+            if o.wildcard == wildcard && o.name.view_of().len == n && o.name.view_of().eq(wire[..n]) {
+                fail ConfigError { msg: "overrides: '$key' is there twice" }
+            }
+        }
+        let v4: Vec<std.sys.Ipv4Addr> = []
+        let v6: Vec<std.sys.Ipv6Addr> = []
+        for text in cfg_strings(t, key)? {
+            let ip = try { std.sys.IpAddr.parse(text)? } catch {
+                _ => fail ConfigError { msg: "overrides: '$key' has '$text', which is not an IP address" },
+            }
+            match ip {
+                .V4(a) => v4.push(a),
+                .V6(a) => v6.push(a),
+            }
+        }
+        if v4.is_empty() && v6.is_empty() { fail ConfigError { msg: "overrides: '$key' has no address" } }
+        out.push(Override { name, wildcard, v4, v6 })
+    }
+    out
+}

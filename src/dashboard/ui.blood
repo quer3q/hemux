@@ -1,0 +1,379 @@
+namespace hemux
+
+// The dashboard's thread: HTTP, login, page files, the statistics, and all text and file work of a config
+// change. What needs the server goes to the DNS thread as a message and comes back as one.
+
+priv const BINARY: str = "application/octet-stream"
+/// The token of the wake-up from the DNS thread in this thread's poller.
+const UI_WAKE: u64 = 1
+priv const CONFIRM_NS: u64 = 60_000 * MS
+priv const BACK_RETRY_NS: u64 = 10_000 * MS
+
+/// What the thread starts with.
+linear struct UiStart {
+    fd: std.os.Fd,
+    poller: std.sys.Poller,
+    rx: std.sync.Receiver<ToUi>,
+    tx: std.sync.Sink<ToDns>,
+    /// Wakes the DNS thread's poller.
+    wake: std.sys.Waker,
+    cfg: Config,
+    path: str,
+    verbose: bool,
+}
+
+fn UiStart.close(move a: UiStart) needs { std.sys.Net, std.sys.Poll } {
+    let UiStart { fd, poller, rx, tx, wake, .. } = move a
+    std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Poll.close(mut poller)
+    rx.release()
+    tx.release()
+    wake.release()
+}
+
+priv linear struct Ui {
+    api: Api,
+    poller: std.sys.Poller,
+    rx: std.sync.Receiver<ToUi>,
+    tx: std.sync.Sink<ToDns>,
+    wake: std.sys.Waker,
+    stats: Stats,
+    /// The settings in use.
+    cfg: Config,
+    path: str,
+    verbose: bool,
+    /// `GET /data` requests that wait for the server's status: connection and query string.
+    asks: Vec<(u64, str)>,
+    /// Settings sent to the DNS thread and not answered yet (one or none), and their new listener.
+    next: Vec<Config>,
+    web: Vec<std.os.Fd>,
+    /// When the new settings go back unless the page keeps them; 0: nothing waits.
+    confirm_until: u64,
+    /// Where the page finds the dashboard after the change, when that moved.
+    confirm_url: str,
+    /// The hash of the config file that the waiting change was made from.
+    base: str,
+}
+
+/// The thread. Returns when the dashboard is turned off, hemux stops or the poller fails.
+fn ui_run(move a: UiStart) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, Assets } {
+    let UiStart { fd, poller, rx, tx, wake, cfg, path, verbose } = move a
+    let api = Api.open(move fd, mut poller)
+    let u = Ui {
+        api: move api, poller: move poller, rx: move rx, tx: move tx, wake, stats: Stats.new(wall_ms(), cfg.dashboard.log_size),
+        cfg: move cfg, path, verbose, asks: [], next: [], web: Vec.new_linear(), confirm_until: 0, confirm_url: "", base: "",
+    }
+    let failed = u.serve()
+    // Waits for room: the DNS thread must learn of a failure.
+    let _ = u.tx.send(.Bye { failed })
+    u.wake.wake()
+    let Ui { api, poller, rx, tx, wake, web, .. } = move u
+    api.close(mut poller)
+    web.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    let _ = try std.sys.Poll.close(mut poller)
+    rx.release()
+    tx.release()
+    wake.release()
+    0
+}
+
+/// True when the poller failed.
+priv fn Ui.serve(mut u: Ui) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, std.os.Libc, Assets } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(16)
+    loop {
+        let now = std.sys.Clock.now()
+        u.api.reap(mut u.poller, now)
+        // Turned off, and the last answers are sent.
+        if u.api.done() { return false }
+        let busy = !u.next.is_empty()
+        if u.confirm_until != 0 && now >= u.confirm_until && !busy { u.undo(NO_CONN, now) }
+        let next = u.api.timer(now)
+        if u.confirm_until != 0 && u.next.is_empty() { next = std.num.min(next, u.confirm_until) }
+        let timeout: Option<u64> = if next == std.u64.MAX { .None } else { .Some(next.saturating_sub(now)) }
+        let _ = std.sys.Poll.wait(mut u.poller, mut events, timeout) catch {
+            std.sys.IoError { kind, .. } => {
+                log("the poller of the dashboard failed: ${kind.message()}; hemux stops")
+                return true
+            }
+        }
+        let now = std.sys.Clock.now()
+        for i in 0..events.len() {
+            let ev = events[i]
+            if ev.token.raw == TOKEN_API {
+                u.api.accept(mut u.poller, now)
+            } else if ev.token.raw > TOKEN_API {
+                if u.api.event(ev, u.cfg.dashboard.password, mut u.poller, now) is .Some(req) { u.route(req, now) }
+            }
+        }
+        // After every wait: a wake-up may stand for several messages.
+        loop {
+            let got = u.rx.try_recv()
+            // hemux stops.
+            if got is .Err(.Closed) { return false }
+            let .Ok(m) = move got else { break }
+            u.message(move m, now)
+        }
+    }
+}
+
+priv fn Ui.note(mut u: Ui, kind: EventKind, text: str) needs { std.sys.Clock, std.sys.Stdio } {
+    if u.verbose { log(text) }
+    u.stats.event(wall_ms(), kind, text)
+}
+
+/// Sends `m` to the DNS thread. This thread may wait for room; that one never waits for this.
+priv fn Ui.ask(mut u: Ui, move m: ToDns) {
+    let _ = u.tx.send(move m)
+    u.wake.wake()
+}
+
+priv fn Ui.reply(mut u: Ui, conn: u64, status: u16, text: str, now: u64) needs { std.sys.Net, std.sys.Poll, Assets } {
+    u.api.reply(conn, status, PLAIN, std.bytes.of_str(text), mut u.poller, now)
+}
+
+/// Answers connection `conn` with the config form.
+priv fn Ui.reply_form(mut u: Ui, conn: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Assets } {
+    let out = std.bytes.Bytes.new()
+    let status = u.form(mut out, now)
+    u.api.reply(conn, status, PLAIN, out.view_of(), mut u.poller, now)
+}
+
+/// The value of `name` in a query string.
+priv fn param(query: str, name: str) -> Option<str> {
+    for part in query.split("&") {
+        if part.starts_with("$name=") { return .Some(part[name.len() + 1..].clone()) }
+    }
+    .None
+}
+
+/// The config form as the page should see it now; 200, or 500 with a sentence instead.
+priv fn Ui.form(u: Ui, mut out: std.bytes.Bytes, now: u64) -> u16 needs { std.sys.Fs } {
+    // A change that waits is only in the new file.
+    let waits = u.confirm_until > now
+    let text = std.sys.Fs.read_text(if waits { "${u.path}.new" } else { u.path.clone() }) catch { _ => "" }
+    let confirm = if waits { "confirm ${(u.confirm_until - now + 999 * MS) / (1000 * MS)} ${u.confirm_url}\n" } else { "" }
+    config_form(text, u.path, confirm, mut out)
+    200
+}
+
+priv fn Ui.route(mut u: Ui, req: ApiRequest, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, Assets } {
+    if !u.cfg.dashboard.enabled {
+        // Turned off; this connection was still open.
+        u.reply(req.conn, 409, "The dashboard is off.", now)
+    } else if !req.post && req.path == "/data" {
+        u.asks.push((req.conn, req.query.clone()))
+        u.forward(req.conn, .Status { conn: req.conn })
+    } else if !req.post && req.path == "/cache" {
+        u.forward(req.conn, .Cache { conn: req.conn, from: std.num.parse_u64(param(req.query, "from") ?? "0") catch { _ => 0 } })
+    } else if !req.post && req.path == "/config" {
+        u.reply_form(req.conn, now)
+    } else if req.post && (req.path == "/config" || req.path == "/edit") {
+        match try u.edit(req, now) {
+            // Otherwise the answer comes when the new upstreams have been tested.
+            .Ok(done) => { if done { u.reply_form(req.conn, now) } }
+            .Err(e) => u.refuse(req.conn, e, now)
+        }
+    } else if req.post && req.path == "/confirm" {
+        if !u.next.is_empty() {
+            u.reply(req.conn, 409, "The settings are changing right now. Try again in a moment.", now)
+            return
+        }
+        if req.body.trim() == "undo" {
+            if u.confirm_until != 0 {
+                u.undo(req.conn, now)
+                return
+            }
+        } else {
+            // Too late: the old settings are back, or return in this turn.
+            if u.confirm_until <= now {
+                u.reply(req.conn, 409, "There is no change to keep any more.", now)
+                return
+            }
+            if (try u.keep()) is .Err(e) {
+                u.refuse(req.conn, e, now)
+                return
+            }
+        }
+        u.reply_form(req.conn, now)
+    } else if req.post && req.path == "/action" {
+        u.forward(req.conn, .Action { conn: req.conn, body: req.body.trim().clone() })
+    } else {
+        u.reply(req.conn, 404, "hemux has no such page.", now)
+    }
+}
+
+/// The answer to `conn` comes from the DNS thread.
+priv fn Ui.forward(mut u: Ui, conn: u64, move m: ToDns) {
+    u.api.wait(conn)
+    u.ask(move m)
+}
+
+/// A config that cannot be saved is also a line in the system log.
+priv fn Ui.refuse(mut u: Ui, conn: u64, e: Refused, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, Assets } {
+    if e.status == 500 { log(e.why) }
+    u.reply(conn, e.status, e.why, now)
+}
+
+priv fn Ui.message(mut u: Ui, move m: ToUi, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, Assets } {
+    match move m {
+        .Records(b) => feed_apply(mut u.stats, b.view_of())
+        .Status { conn, st } => u.data(conn, move st, now)
+        .Done { conn, status, binary, body } => u.api.reply(conn, status, if binary { BINARY } else { PLAIN }, body.view_of(), mut u.poller, now)
+        .Applied { conn, back, status, why, same } => u.applied(conn, back, status, why, same, now)
+        .Clear => u.stats.clear(wall_ms())
+    }
+}
+
+/// The answer to `GET /data`, now that the server's part is here and every record before it is counted.
+priv fn Ui.data(mut u: Ui, conn: u64, move status: Status, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Assets } {
+    let .Some(i) = (u.asks.find_index { a => a.0 == conn }) else { return }
+    let .Ok((_, query)) = try u.asks.swap_remove(i) else { return }
+    let st = move status
+    // `client=<ip>`, with `:` as it is or URL-encoded.
+    let client: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse((param(query, "client") ?? "").replace("%3A", ":").replace("%3a", ":"))
+    if client is .Some(ip) { st.client = .Some(ip_bits(ip)) }
+    for c in u.stats.clients {
+        st.client_devices.push(match device_of(u.cfg, (c.hi, c.lo)) {
+            .Some(d) => d.to_u8(),
+            .None => 255,
+        })
+    }
+    if u.confirm_until > now { st.confirm_s = (u.confirm_until - now + 999 * MS) / (1000 * MS) }
+    u.stats.sample(st.now)
+    u.stats.roll(st.now)
+    let after: Option<u64> = match param(query, "log") {
+        .Some(n) => .Some(std.num.parse_u64(n) catch { _ => 0 }),
+        .None => .None,
+    }
+    let out = std.bytes.Bytes.new()
+    encode_data(u.stats, st, param(query, "tables") ?? "", after, mut out)
+    u.api.reply(conn, 200, BINARY, out.view_of(), mut u.poller, now)
+}
+
+/// Writes `text` beside the config file, with that file's mode.
+priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { Refused } {
+    let mode: u32 = match try std.sys.Fs.stat(path) {
+        .Ok(st) => st.mode.to_u32() & 4095,
+        .Err(_) => 384,
+    }
+    let new = "$path.new"
+    let _ = try std.sys.Fs.remove(new)
+    let written = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(new), .Truncate, mode)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        // A power cut after the rename must not leave an empty config file.
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    if written is .Err(std.sys.IoError { kind, .. }) {
+        let _ = try std.sys.Fs.remove(new)
+        fail Refused { status: 500, why: "Cannot write $new: ${kind.message()}. hemux must be allowed to write in that folder. Nothing changed." }
+    }
+}
+
+/// The new text becomes the config file.
+priv fn Ui.keep(mut u: Ui) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refused } {
+    if config_hash(std.sys.Fs.read_text(u.path) catch { _ => "" }) != u.base {
+        fail Refused { status: 409, why: "The config file was changed by hand in the meantime and was not replaced." }
+    }
+    std.sys.Fs.rename("${u.path}.new", u.path) catch {
+        std.sys.IoError { kind, .. } => fail Refused { status: 500, why: "Cannot replace ${u.path}: ${kind.message()}. The file still has the old settings." },
+    }
+    if u.confirm_until != 0 { u.note(.Config, "the new settings are kept") }
+    u.confirm_until = 0
+}
+
+/// `POST /config` and `POST /edit`. False: the answer comes later.
+priv fn Ui.edit(mut u: Ui, req: ApiRequest, now: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Refused } {
+    if u.confirm_until != 0 || !u.next.is_empty() { fail Refused { status: 409, why: "Keep or undo the waiting change first." } }
+    let disk = std.sys.Fs.read_text(u.path) catch { _ => fail Refused { status: 500, why: "Cannot read ${u.path}. Nothing changed." } }
+    let cut = (try req.body.find("\n")).ok().unwrap_or(req.body.len())
+    let rest: str = req.body[std.num.min(cut + 1, req.body.len())..].clone()
+    if req.body[..cut] != "hash ${config_hash(disk)}" {
+        fail Refused { status: 409, why: "The config file changed since this page read it. Nothing changed." }
+    }
+    let text = if req.path == "/config" { rest } else { edit_config(disk, rest)? }
+    let (cfg, warnings) = parse_config(text) catch { ConfigError { msg } => fail Refused { status: 400, why: "$msg. Nothing changed." } }
+    if text == disk { return true }
+    for w in warnings { log("config: $w") }
+    write_new(u.path, text)?
+    u.base = config_hash(disk)
+    let live = restart_key(cfg) == restart_key(u.cfg)
+    let done = try {
+        if live { u.keep()? } else { u.apply(cfg.clone(), req.conn, false)? }
+    }
+    if done is .Err(e) {
+        let _ = try std.sys.Fs.remove("${u.path}.new")
+        fail e
+    }
+    if !live { return false }
+    // Nothing that needs a socket changed: in use at once.
+    u.stats.set_log_size(cfg.dashboard.log_size)
+    u.cfg = cfg.clone()
+    u.ask(.Live { cfg: move cfg })
+    u.note(.Config, "config changed")
+    true
+}
+
+/// Hands settings that need new sockets or upstreams to the DNS thread; its `Applied` goes to `conn`.
+/// A new address of the dashboard is opened here, so a failure changes nothing.
+priv fn Ui.apply(mut u: Ui, move cfg: Config, conn: u64, back: bool) needs { std.sys.Net } fails { Refused } {
+    if cfg.dashboard.enabled && web_addr(cfg) != web_addr(u.cfg) && cfg.dashboard.bind is .Some(addr) {
+        if u.cfg.dashboard.enabled && u.cfg.dashboard.bind is .Some(old) { same_port(u.path, "dashboard.bind_addr", old, addr)? }
+        let fd = api_listen(addr) catch { std.sys.IoError { kind, .. } => fail cannot_listen(addr, kind) }
+        u.web.push_linear(move fd)
+    }
+    u.next.push(cfg.clone())
+    u.forward(conn, .Apply { conn, cfg: move cfg, back })
+}
+
+/// The settings of the config file return: the new ones were not kept. When that fails the change
+/// stays open and this is tried again; a restart starts with the old file anyway.
+priv fn Ui.undo(mut u: Ui, conn: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, Assets } {
+    let back = try {
+        let loaded: Option<(Config, Vec<str>)> = try load_config(u.path)
+        let .Some((cfg, _)) = loaded else { fail Refused { status: 500, why: "${u.path} does not load any more." } }
+        u.apply(move cfg, conn, true)?
+    }
+    if back is .Err(e) { u.back_failed(conn, e.why, now) }
+}
+
+priv fn Ui.back_failed(mut u: Ui, conn: u64, cause: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, Assets } {
+    u.confirm_until = now + BACK_RETRY_NS
+    let why = "Cannot go back to the old settings: $cause The new settings stay in use. hemux tries again in 10 s, and a restart brings the old ones back too."
+    log(why)
+    u.reply(conn, 500, why, now)
+}
+
+/// The DNS thread took the settings of `apply` into use, or refused them.
+priv fn Ui.applied(mut u: Ui, conn: u64, back: bool, status: u16, why: str, same: Vec<u64>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Fs, Assets } {
+    let .Ok(cfg) = try u.next.pop() else { return }
+    if status != 200 {
+        std.mem.replace(mut u.web, Vec.new_linear()).drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+        if back {
+            u.back_failed(conn, why, now)
+        } else {
+            let _ = try std.sys.Fs.remove("${u.path}.new")
+            u.refuse(conn, Refused { status, why: why.clone() }, now)
+        }
+        return
+    }
+    // The statistics follow the upstreams to their new indexes.
+    u.stats.remap(same)
+    u.stats.set_log_size(cfg.dashboard.log_size)
+    u.confirm_url = if cfg.dashboard.enabled && web_addr(cfg) != web_addr(u.cfg) { "http://${web_addr(cfg)}/" } else { "" }
+    if cfg.dashboard.password != u.cfg.dashboard.password { u.api.forget_logins() }
+    // Open connections still get their answers; then the thread ends.
+    if !cfg.dashboard.enabled { u.api.stop(mut u.poller) }
+    std.mem.replace(mut u.web, Vec.new_linear()).drain_with { move fd => u.api.relisten(move fd, mut u.poller) }
+    u.cfg = move cfg
+    if back {
+        u.confirm_until = 0
+        let _ = try std.sys.Fs.remove("${u.path}.new")
+        u.note(.Config, "back to the old settings")
+    } else if u.cfg.dashboard.enabled {
+        u.confirm_until = now + CONFIRM_NS
+        u.note(.Config, "new settings in use; they go back in 60 s unless the dashboard keeps them")
+    }
+    u.reply_form(conn, now)
+}

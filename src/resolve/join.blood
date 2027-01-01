@@ -1,0 +1,159 @@
+namespace hemux
+
+/// DS, DNSKEY and A questions that one answer may wait for, one after the other.
+priv const MAX_HELD_QUESTIONS: u64 = 24
+
+/// The key of the question for `rtype` at `name` with the DO and CD bits `bits`.
+priv fn question_key(name: [u8], rtype: u16, bits: u8) -> Vec<u8> {
+    let key: Vec<u8> = name.to_vec()
+    key.push_u16_be(rtype)
+    key.push_u16_be(1)
+    key.push(bits)
+    key
+}
+
+priv fn signature_type(rtype: u16) -> bool { rtype == TYPE_RRSIG || rtype == TYPE_NSEC || rtype == TYPE_NSEC3 }
+
+/// Makes the answer of `p` a SERVFAIL.
+priv fn servfail(mut p: Pending) {
+    p.answer.clear()
+    p.answer.push_u16_be(0)
+    p.answer.push_u16_be(0x8182)
+    p.answer.push_u16_be(1)
+    p.answer.push_u16_be(0)
+    p.answer.push_u32_be(0)
+    p.answer.push_bytes(p.key.view_of()[0..p.key.len() - 1])
+    p.left = 0
+}
+
+/// An answer that is not checked: AD off, and the signature records only for a client that asked for them.
+priv fn unchecked(mut p: Pending, move rrs: Vec<Rr>, rtype: u16, dnssec_ok: bool) {
+    let flags = rd16(p.answer, 2) & 0xFFDF
+    if dnssec_ok {
+        p.answer.set(3, flags.to_u8())
+        return
+    }
+    rrs.retain { r => !signature_type(r.rtype) || r.rtype == rtype }
+    build_response(flags, p.key.view_of()[0..p.key.len() - 1], rrs, false, mut p.answer)
+}
+
+/// Checks the signatures of the answer of `p` and shapes it for its client. `.Some`: the key of
+/// a question that has to be answered first.
+priv fn Server.check(mut s: Server, mut p: Pending, name: [u8], rtype: u16, bits: u8) -> Option<Vec<u8>> needs { quic.Native, Tls, std.sys.Clock } {
+    let rcode = p.answer.byte(3) & 0x0F
+    let rrs = parse_records(p.answer) catch { _ => {
+        servfail(mut p)
+        return .None
+    } }
+    let dnssec_ok = (bits & 1) != 0
+    if (bits & 2) != 0 {
+        unchecked(mut p, move rrs, rtype, dnssec_ok)
+        return .None
+    }
+    s.trust.dated = ""
+    let verdict = s.trust.check(name, rtype, rcode, rrs, wall_ms() / 1000, mut p.sigs)
+    match move verdict {
+        .Need { name, rtype } => return .Some(question_key(name, rtype, 1)),
+        .Unsigned => unchecked(mut p, move rrs, rtype, dnssec_ok),
+        .Wrong => {
+            // A wrong clock also ends here; the link's clock line says so.
+            if !s.trust.dated.is_empty() && p.by < s.links.len_linear() {
+                s.links[p.by].clock_reason = std.mem.take(mut s.trust.dated)
+                s.links[p.by].dirty = true
+            }
+            servfail(mut p)
+        }
+        .Secure { ttl, keep } => {
+            keep.sort()
+            let kept: Vec<Rr> = []
+            for i in keep {
+                if !dnssec_ok && signature_type(rrs[i].rtype) && rrs[i].rtype != rtype { continue }
+                let r = rrs[i].clone()
+                r.ttl = std.num.min(r.ttl, ttl)
+                kept.push(move r)
+            }
+            let flags = (rd16(p.answer, 2) & 0xFDCF) | 0x0020
+            build_response(flags, p.key.view_of()[0..p.key.len() - 1], kept, dnssec_ok, mut p.answer)
+            p.left = std.num.max(ttl, 1)
+        }
+    }
+    .None
+}
+
+/// The answer of `p` is in: checks its signatures and builds the DNS64 answer where the config asks
+/// for it, then caches it and ends the question. An answer that needs another question first is held.
+fn Server.settle(mut s: Server, move p: Pending, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let qlen = p.key.len() - 1
+    let bits = p.key[qlen]
+    let name: Vec<u8> = p.key.view_of()[0..qlen - 4].to_vec()
+    let rtype = rd16(p.key, qlen - 4)
+    let rcode = p.answer.byte(3) & 0x0F
+    if s.cfg.dnssec && (rcode == 0 || rcode == 3) {
+        if s.check(mut p, name, rtype, bits) is .Some(need) {
+            s.hold(move p, move need, now)
+            return
+        }
+    }
+    // A client that sets DO and CD checks for itself and gets the answer as it is (RFC 6147 5.5).
+    if !s.cfg.dns64.is_empty() && rtype == TYPE_AAAA && bits != 3 && (p.answer.byte(3) & 0x0F) == 0 && !has_answer(p.answer, TYPE_AAAA) {
+        p.dns64 = true
+        s.hold(move p, question_key(name, TYPE_A, bits), now)
+        return
+    }
+    s.conclude(move p, now)
+}
+
+/// Keeps `p` until the question `need` is answered, and asks it.
+priv fn Server.hold(mut s: Server, move p: Pending, move need: Vec<u8>, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    for a in p.attempts { s.links[a.link].cancel(a.id, mut s.io) }
+    p.attempts.clear()
+    p.asked += 1
+    // The same question again: its answer did not bring what was missing.
+    if p.asked > MAX_HELD_QUESTIONS || need == p.need || need == p.key {
+        servfail(mut p)
+        p.dns64 = false
+        s.conclude(move p, now)
+        return
+    }
+    p.need = need.clone()
+    p.held = true
+    p.hedge_at = std.u64.MAX
+    let key = p.key.clone()
+    s.pending.push(move p)
+    if s.enqueue(move need, .None, now) { return }
+    // No room for one more question.
+    let .Some(pi) = s.pending.find_index { q => q.held && q.key == key } else { return }
+    let p = s.pending.remove(pi) catch { _ => return }
+    p.answer.clear()
+    s.finish(move p, now)
+}
+
+/// The question `key` has ended with `answer` (empty: none): the answers held for it go on.
+fn Server.release_held(mut s: Server, key: [u8], answer: [u8], now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        let .Some(pi) = s.pending.find_index { p => p.held && p.need.view_of().eq(key) } else { return }
+        let p = s.pending.remove(pi) catch { _ => return }
+        p.held = false
+        if !p.dns64 {
+            s.settle(move p, now)
+            continue
+        }
+        p.dns64 = false
+        let qlen = p.key.len() - 1
+        let made = std.bytes.Bytes.new()
+        let failed = answer.len() < 12 || ((answer[3] & 0x0F) != 0 && (answer[3] & 0x0F) != 3)
+        if failed { servfail(mut p) } else if dns64_answer(s.cfg.dns64, p.key.view_of()[0..qlen], p.answer, answer, (p.key[qlen] & 1) != 0, mut made) { p.answer = move made }
+        s.conclude(move p, now)
+    }
+}
+
+/// Caches the final answer of `p` and sends it to everyone who waits.
+priv fn Server.conclude(mut s: Server, move p: Pending, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match (try scan(mut p.answer, 0)) {
+        .Ok(found) => {
+            s.cache.parts[s.cache.part(p.key)].with_mutex { c => if p.left > 0 { c.put_checked(p.key, p.answer, found, now, p.left) } else { c.put(p.key, p.answer, found, now) } }
+        }
+        .Err(_) => p.answer.clear()
+    }
+    s.finish(move p, now)
+}

@@ -1,0 +1,461 @@
+namespace hemux
+
+// The extra DNS threads. Each has a UDP socket of its own on the DNS address (SO_REUSEPORT: the
+// system spreads the clients over the sockets) and answers what the rules and the cache know;
+// everything else goes to the main thread, which alone has the upstreams, the open questions, TCP,
+// the lists and the settings. A thread never sees a change: the main thread ends them all before
+// one, and the load starts them again.
+//
+// A socket is never closed while its address is in use: when its thread ends the main thread reads
+// it and the next thread that starts takes it, so no datagram that waits in it is lost.
+//
+// One client address and port puts all its queries into one socket. A thread that reads a full batch
+// while another thread sleeps names its socket in `overflow`, and the sleeper reads it too.
+
+priv const WORKER_WAKE: u64 = 1
+priv const WORKER_UDP: u64 = 2
+/// The main thread's poller tokens of the extra sockets that have no thread: this one and the next 6.
+const TOKEN_SPARE: u64 = 5
+/// Questions that may wait for the main thread. A thread waits for room, so none is lost.
+priv const HANDOFF_PLACES: u64 = 256
+/// Records wait at most this long for a batch to fill before the dashboard gets them.
+priv const WORKER_FEED_NS: u64 = 50 * MS
+
+/// What an extra thread cannot do itself.
+enum Handoff {
+    /// A client's datagram, to be handled as if the main thread had read it.
+    Query { pkt: Vec<u8>, addr: std.sys.SocketAddr },
+    /// The cached answer for `key` was served and is near its end.
+    Refresh { key: Vec<u8> },
+}
+
+/// What an extra thread starts with.
+linear struct Worker {
+    /// Its socket. The main thread owns and closes it, after this thread has ended.
+    udp: std.os.Fd,
+    /// Its bit in `sleeping`.
+    bit: u64,
+    sleeping: Shared<Atomic<u64>>,
+    overflow: Shared<Atomic<u64>>,
+    poller: std.sys.Poller,
+    cfg: Config,
+    list: Shared<Blocklist>,
+    cache: Caches,
+    bucket: Shared<Atomic<u64>>,
+    dropped: Shared<Atomic<u64>>,
+    busy: Shared<Atomic<u64>>,
+    seen: Shared<Atomic<u64>>,
+    to_main: std.sync.Sink<Handoff>,
+    wake_main: std.sys.Waker,
+    /// Set by the main thread before the wake-up that ends this thread.
+    stop: Shared<Atomic<bool>>,
+    /// One item each while the dashboard is on.
+    feed: Vec<std.sync.Sink<ToUi>>,
+    wake_ui: Vec<std.sys.Waker>,
+    /// Records not offered yet, how many, and how many were dropped.
+    batch: std.bytes.Bytes,
+    records: u64,
+    lost: u64,
+    handed: bool,
+}
+
+/// Lets everything go. Returns the records the dashboard did not take.
+priv fn Worker.close(move w: Worker) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let Worker { udp, poller, list, cache, bucket, dropped, busy, seen, to_main, wake_main, stop, sleeping, overflow, feed, wake_ui, lost, .. } = move w
+    let _ = std.os.into_raw(move udp)
+    sleeping.release_atomic()
+    overflow.release_atomic()
+    let _ = try std.sys.Poll.close(mut poller)
+    list.release()
+    cache.release()
+    bucket.release_atomic()
+    dropped.release_atomic()
+    busy.release_atomic()
+    seen.release_atomic()
+    to_main.release()
+    wake_main.release()
+    stop.release_atomic()
+    feed.drain_with { move f => f.release() }
+    wake_ui.drain_with { move k => k.release() }
+    lost
+}
+
+/// The thread. Returns when the main thread says so, with the records the dashboard did not take.
+priv fn worker_run(move w: Worker) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let rx = std.bytes.Bytes.with_capacity(2048)
+    let out = std.bytes.Bytes.new()
+    let woke = std.sys.Clock.now()
+    // The last batch was full: there is more to read.
+    let more = false
+    loop {
+        let now = std.sys.Clock.now()
+        w.busy.with { a => a.fetch_add(now - woke, .Relaxed) }
+        let timeout: Option<u64> = if more { .Some(0) } else if w.batch.is_empty() { .None } else { .Some(WORKER_FEED_NS) }
+        if !more { w.sleeping.with { a => a.fetch_or(w.bit, .SeqCst) } }
+        let n = std.sys.Poll.wait(mut w.poller, mut events, timeout) catch { _ => {
+            // `rescale` takes the socket back.
+            w.wake_main.wake()
+            break
+        } }
+        if !more { w.sleeping.with { a => a.fetch_and(std.u64.MAX ^ w.bit, .SeqCst) } }
+        woke = std.sys.Clock.now()
+        // What was read is always answered or handed over first: the stop is looked at between batches.
+        if (w.stop.with { a => a.load(.Acquire) }) { break }
+        if n == 0 && !more {
+            w.flush()
+            continue
+        }
+        let own = w.udp.borrow().raw_fd()
+        let seen = w.read(own, woke, mut rx, mut out)
+        more = seen == MAX_BATCH
+        let other = w.overflow.with { a => a.load(.Relaxed) }
+        if more {
+            // Somebody sleeps: the main thread sends it here.
+            if (w.sleeping.with { a => a.load(.Relaxed) }) != 0 {
+                w.overflow.with { a => a.store(own.to_u64() + 1, .Relaxed) }
+                w.handed = true
+            }
+        } else if other != 0 {
+            let helped = w.read((other - 1).to_i32(), woke, mut rx, mut out)
+            seen += helped
+            more = helped == MAX_BATCH
+            if !more { w.overflow.with { a => a.compare_exchange(other, 0, .Relaxed, .Relaxed) } }
+        }
+        w.seen.with { a => a.fetch_add(seen, .Relaxed) }
+        if std.mem.replace(mut w.handed, false) { w.wake_main.wake() }
+    }
+    // Twice: the second one carries the note about records the first could not bring.
+    w.flush()
+    w.flush()
+    w.close()
+}
+
+/// Reads up to a batch from the socket `raw` and answers it. Returns how many datagrams there were.
+/// `raw` is open as long as this thread runs: see the top of the file.
+priv fn Worker.read(mut w: Worker, raw: i32, now: u64, mut rx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let seen: u64 = 0
+    for _ in 0..MAX_BATCH {
+        rx.clear()
+        let info = std.sys.Net.recv_from(fd, mut rx, 2048) catch { _ => break }
+        seen += 1
+        if !client_allowed(info.addr.ip()) { continue }
+        if !rate_allows(w.bucket, w.cfg.rate_limit, now) {
+            w.dropped.with { a => a.fetch_add(1, .Relaxed) }
+            continue
+        }
+        w.answer(rx.view_of()[0..info.len], info.addr, now, mut out)
+    }
+    let _ = std.os.into_raw(move fd)
+    seen
+}
+
+/// `Server.answer` for what needs no upstream.
+priv fn Worker.answer(mut w: Worker, pkt: [u8], addr: std.sys.SocketAddr, now: u64, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    if pkt.len() < 12 || (pkt[2] & 0x80) != 0 { return }
+    if (pkt[2] & 0x78) != 0 {
+        header_reply(pkt, RCODE_NOTIMP, mut out)
+        let _ = try std.sys.Net.send_to(w.udp, addr, out)
+        return
+    }
+    let q = parse_query(pkt) catch { _ => {
+        header_reply(pkt, RCODE_FORMERR, mut out)
+        let _ = try std.sys.Net.send_to(w.udp, addr, out)
+        return
+    } }
+    let from: Option<std.sys.IpAddr> = if w.cfg.devices.is_empty() { .None } else { .Some(addr.ip()) }
+    let refresh = false
+    let .Some(outcome) = decide_local(w.cfg, w.list, w.cache, q, from, false, q.udp_max, now, mut refresh, mut out) else {
+        w.hand(.Query { pkt: pkt.to_vec(), addr })
+        return
+    }
+    let _ = try std.sys.Net.send_to(w.udp, addr, out)
+    if refresh { w.hand(.Refresh { key: q.key.clone() }) }
+    if w.feed.len_linear() == 0 || out.len() < 12 { return }
+    let (hi, lo) = ip_bits(addr.ip())
+    feed_query(mut w.batch, wall_ms(), q.name(), q.qtype, outcome, 0, out.byte(3) & 0x0F, std.sys.Clock.now().saturating_sub(now), pkt.len(), out.len(), hi, lo)
+    w.records += 1
+    if w.batch.len() >= FEED_BATCH { w.flush() }
+}
+
+priv fn Worker.hand(mut w: Worker, move h: Handoff) {
+    w.handed = true
+    let .Err(.Full { item }) = w.to_main.try_send(move h) else { return }
+    // The main thread is behind: it is woken and this thread waits for room, as a full socket would make a client wait.
+    w.wake_main.wake()
+    let _ = w.to_main.send(move item)
+}
+
+/// Offers the open batch to the dashboard, as `Server.flush` does.
+priv fn Worker.flush(mut w: Worker) needs { std.sys.Clock } {
+    if w.feed.len_linear() == 0 || w.batch.is_empty() { return }
+    let b = std.mem.replace(mut w.batch, std.bytes.Bytes.with_capacity(FEED_BATCH + 512))
+    let n = std.mem.replace(mut w.records, 0)
+    if w.feed[0].try_send(.Records(move b)) is .Ok(_) {
+        if w.lost > 0 {
+            let lost = std.mem.replace(mut w.lost, 0)
+            feed_event(mut w.batch, wall_ms(), .Other, "$lost records were not counted: the dashboard was busy")
+            w.records = 1
+        }
+    } else {
+        w.lost += n
+    }
+    w.wake_ui[0].wake()
+}
+
+/// The main thread's end of the extra DNS threads. Made when the first one starts.
+linear struct Crew {
+    from: std.sync.Channel<Handoff>,
+    /// The threads send through shares of this one. It stays: a channel closes with its last sink.
+    to: std.sync.Sink<Handoff>,
+    /// Wakes the main thread's poller: what was handed over is done at the start of each turn.
+    wake: std.sys.Waker,
+    /// The newest is last.
+    hands: Vec<Hand>,
+}
+
+/// One extra thread, as the main thread holds it.
+linear struct Hand {
+    thread: std.sys.Thread<u64>,
+    /// Makes it read the socket in `overflow`, or end when `stop` is set.
+    wake: std.sys.Waker,
+    stop: Shared<Atomic<bool>>,
+}
+
+/// How many threads may run: the CPUs hemux may use, `MAX_THREADS` at most.
+fn thread_limit() -> u64 needs { std.sys.Fs, std.os.Libc } {
+    // Only Linux spreads the clients of one UDP port over its sockets: macOS gives all to one, Windows has no such group.
+    if !(std.os.target() is .Linux) { return 1 }
+    let cpus = std.num.max(std.os.cpu_count(), 1)
+    let text: Option<str> = try std.sys.Fs.read_text("/sys/fs/cgroup/cpu.max")
+    if text is .Some(line) && quota_cpus(line) is .Some(quota) { cpus = std.num.min(cpus, quota) }
+    std.num.min(cpus, MAX_THREADS)
+}
+
+/// The socket `raw` has more than this thread takes: an extra thread that sleeps reads it too.
+fn Server.spill(mut s: Server, raw: i32) {
+    if s.dns_threads() == 1 { return }
+    s.overflow.with { a => a.store(raw.to_u64() + 1, .Relaxed) }
+    s.crew[0].call(s.sleeping.with { a => a.load(.Relaxed) })
+}
+
+/// Wakes one of the threads that `sleeping` names. Bit 0 is the main thread.
+priv fn Crew.call(mut c: Crew, sleeping: u64) {
+    let hands = sleeping >> 1
+    if hands == 0 { return }
+    let i = std.u64.trailing_zeros(hands)
+    if i < c.hands.len_linear() { c.hands[i].wake.wake() }
+}
+
+/// Reads the socket that has more than its thread takes, and sends a sleeping thread there too.
+/// True: it still has more, so this thread must not wait.
+fn Server.help(mut s: Server, now: u64) -> bool needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if s.dns_threads() == 1 { return false }
+    let other = s.overflow.with { a => a.load(.Relaxed) }
+    if other == 0 { return false }
+    s.crew[0].call(s.sleeping.with { a => a.load(.Relaxed) })
+    if s.udp_read((other - 1).to_i32(), now) { return true }
+    s.overflow.with { a => a.compare_exchange(other, 0, .Relaxed, .Relaxed) }
+    false
+}
+
+priv fn share_port(raw: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    // Windows has neither the option nor the call; `thread_limit` keeps it from coming here.
+    if !(std.os.target() is .Windows) { let _ = std.os.Libc.setsockopt(raw, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, std.os.SockOpt { value: 1 }, 4)? }
+}
+
+/// One more socket on the DNS address, for the system to spread the clients over. Not watched yet.
+priv fn group_socket(addr: std.sys.SocketAddr, first: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    // The first socket is bound without it, so that no other program can share the port while one
+    // thread serves; the system takes it into the group when the second socket is bound.
+    share_port(first.borrow().raw_fd())?
+    let fd = std.sys.Net.socket(addr.family(), .Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    share_port(fd.borrow().raw_fd())?
+    std.sys.Net.bind(fd, addr)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    move fd
+}
+
+/// Closes the extra sockets. No extra thread runs: only then is a socket's number free to mean another.
+fn Server.close_socks(mut s: Server) needs { std.sys.Net, std.sys.Poll } {
+    s.overflow.with { a => a.store(0, .Relaxed) }
+    for i in 0..s.socks.len_linear() { let _ = try std.sys.Poll.deregister_fd(mut s.io.poller, s.socks[i].borrow()) }
+    std.mem.replace(mut s.socks, Vec.new_linear()).drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// DNS threads that run now, this one included.
+fn Server.dns_threads(s: Server) -> u64 {
+    if s.crew.len_linear() == 0 { 1 } else { 1 + s.crew[0].hands.len_linear() }
+}
+
+/// Starts one more DNS thread. False when the system refuses.
+priv fn Server.hire(mut s: Server) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads, std.os.Libc } {
+    if s.crew.len_linear() == 0 {
+        // A poller has one wake-up: the dashboard's thread has it already when it runs.
+        let from: std.sync.Channel<Handoff> = std.sync.Channel.new(HANDOFF_PLACES)
+        let to = from.sink()
+        if s.ui.len_linear() == 1 {
+            s.crew.push_linear(Crew { from: move from, to: move to, wake: s.ui[0].wake_dns.share(), hands: Vec.new_linear() })
+        } else if (try s.io.poller.waker(token(TOKEN_WAKE))) is .Ok(wake) {
+            s.crew.push_linear(Crew { from: move from, to: move to, wake, hands: Vec.new_linear() })
+        } else {
+            to.release()
+            from.close_drain { move _h => () }
+            return false
+        }
+    }
+    let at = s.crew[0].hands.len_linear()
+    let readable = std.sys.Interest.of(.Readable)
+    if at == s.socks.len_linear() {
+        let made: Option<std.os.Fd> = try group_socket(s.cfg.bind, s.udp)
+        let .Some(fd) = move made else { return false }
+        // Watched here until the thread runs: datagrams come from now on.
+        if (try std.sys.Poll.register_fd(mut s.io.poller, fd.borrow(), token(TOKEN_SPARE + at), readable)) is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            return false
+        }
+        s.socks.push_linear(move fd)
+    }
+    let raw = s.socks[at].borrow().raw_fd()
+    let .Ok(poller) = try std.sys.Poll.open() else { return false }
+    let .Ok(wake) = try poller.waker(token(WORKER_WAKE)) else {
+        let _ = try std.sys.Poll.close(mut poller)
+        return false
+    }
+    if (try std.sys.Poll.register(mut poller, raw, token(WORKER_UDP), readable)) is .Err(_) {
+        wake.release()
+        let _ = try std.sys.Poll.close(mut poller)
+        return false
+    }
+    let stop = Shared.new_atomic(false)
+    let feed: Vec<std.sync.Sink<ToUi>> = Vec.new_linear()
+    let wake_ui: Vec<std.sys.Waker> = Vec.new_linear()
+    if s.feeds() {
+        feed.push_linear(s.ui[0].feed.share())
+        wake_ui.push_linear(s.ui[0].wake.share())
+    }
+    let w = Worker {
+        udp: std.os.from_raw(raw), bit: 2 << at, sleeping: s.sleeping.share(), overflow: s.overflow.share(), poller: move poller, cfg: s.cfg.clone(), list: s.list.now[0].share(), cache: s.cache.share(),
+        bucket: s.bucket.share(), dropped: s.dropped.share(), busy: s.crew_busy.share(), seen: s.crew_seen.share(),
+        to_main: s.crew[0].to.share(), wake_main: s.crew[0].wake.share(), stop: stop.share(), feed: move feed, wake_ui: move wake_ui,
+        batch: std.bytes.Bytes.new(), records: 0, lost: 0, handed: false,
+    }
+    // 128 KB: the deepest path is a rule lookup, about 2 KB.
+    let spawned = std.sys.Thread.spawn(move w, std.sys.Thread.Options { name: .Some("hemux-dns"), stack_bytes: .Some(131_072) }) { move a => worker_run(move a) }
+    match move spawned {
+        .Ok(t) => {
+            let _ = try std.sys.Poll.deregister(mut s.io.poller, raw)
+            s.crew[0].hands.push_linear(Hand { thread: move t, wake, stop: move stop })
+            true
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let _ = arg.close()
+            stop.release_atomic()
+            wake.release()
+            false
+        }
+    }
+}
+
+/// Ends extra DNS threads until `keep` are left. Each first answers or hands over what it has read,
+/// and its questions are taken here meanwhile, so it never waits for room.
+fn Server.dismiss(mut s: Server, keep: u64) needs { std.sys.Clock, std.sys.Poll } {
+    if s.crew.len_linear() == 0 { return }
+    while s.crew[0].hands.len_linear() > keep {
+        let .Ok(h) = try s.crew[0].hands.pop_linear() else { return }
+        let Hand { thread, wake, stop } = move h
+        stop.with { a => a.store(true, .Release) }
+        wake.wake()
+        while !thread.is_finished() {
+            let _ = s.crew[0].from.drain(mut s.handed)
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000 })
+        }
+        let lost = thread.join()
+        wake.release()
+        stop.release_atomic()
+        // Its socket stays in use: what waits in it is read here.
+        let at = s.crew[0].hands.len_linear()
+        let _ = try std.sys.Poll.register_fd(mut s.io.poller, s.socks[at].borrow(), token(TOKEN_SPARE + at), std.sys.Interest.of(.Readable))
+        if s.ui.len_linear() == 1 { s.ui[0].lost += lost }
+    }
+    let _ = s.crew[0].from.drain(mut s.handed)
+}
+
+/// Does what the extra threads handed over.
+fn Server.crew_turn(mut s: Server, now: u64) needs { quic.Native, Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if s.crew.len_linear() == 1 { let _ = s.crew[0].from.drain(mut s.handed) }
+    for h in std.mem.take(mut s.handed) {
+        match h {
+            .Query { pkt, addr } => s.handle(pkt, .Udp(addr), now)
+            .Refresh { key } => { let _ = s.enqueue(key.clone(), .None, now) }
+        }
+    }
+}
+
+fn Crew.close(move c: Crew) {
+    let Crew { from, to, wake, hands } = move c
+    // `Server.dismiss` has ended them all.
+    hands.drain_with { move h =>
+        let Hand { thread, wake, stop } = move h
+        let _ = thread.join()
+        wake.release()
+        stop.release_atomic()
+    }
+    wake.release()
+    to.release()
+    from.close_drain { move _h => () }
+}
+
+/// Counts the load since the last time and starts or ends DNS threads for it (`threads_wanted`).
+fn Server.rescale(mut s: Server, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Threads, std.os.Libc } {
+    let window = now - s.scaled_at
+    s.scaled_at = now
+    let busy = std.mem.replace(mut s.busy, 0) + s.crew_busy.with { a => a.swap(0, .Relaxed) }
+    let seen = std.mem.replace(mut s.seen, 0) + s.crew_seen.with { a => a.swap(0, .Relaxed) }
+    // A thread whose poller failed has ended: nobody reads its socket until it is taken back.
+    let dead = false
+    for i in 0..s.dns_threads() - 1 { if s.crew[0].hands[i].thread.is_finished() { dead = true } }
+    if dead { s.dismiss(0) }
+    let threads = s.dns_threads()
+    let most = std.num.max(s.limit.saturating_sub(s.ui.len_linear()), 1)
+    let want = threads_wanted(busy * 100 / window, seen * 1000 * MS / window, threads, most)
+    if want > threads {
+        s.calm_from = 0
+        // Not while the list is changed: see `ListCell`.
+        if s.lists.edits() { return }
+        for _ in threads..want { if !s.hire() { break } }
+    } else if want < threads {
+        if s.calm_from == 0 {
+            s.calm_from = now
+            s.calm_keep = want
+        }
+        // As many stay as the busiest moment of the calm time asked for.
+        s.calm_keep = std.num.max(s.calm_keep, want)
+        if now - s.calm_from >= SCALE_CALM_NS {
+            s.dismiss(s.calm_keep - 1)
+            s.calm_from = 0
+        }
+    } else {
+        s.calm_from = 0
+    }
+}
+
+/// Says in the event list how many queries `[server] rate_limit` dropped, at most once a minute.
+fn Server.note_drops(mut s: Server, now: u64) needs { std.sys.Clock, std.sys.Stdio } {
+    if s.drops_noted != 0 && now < s.drops_noted + DROP_NOTE_NS { return }
+    if (s.dropped.with { a => a.load(.Relaxed) }) == 0 { return }
+    let n = s.dropped.with { a => a.swap(0, .Relaxed) }
+    s.drops_noted = now
+    s.note(.Other, "$n queries got no answer: more than the limit of ${s.cfg.rate_limit} a second")
+}
+
+/// One client query came in. False: it is over `[server] rate_limit` and gets no answer.
+fn Server.admit(mut s: Server, now: u64) -> bool {
+    s.seen += 1
+    if rate_allows(s.bucket, s.cfg.rate_limit, now) { return true }
+    s.dropped.with { a => a.fetch_add(1, .Relaxed) }
+    false
+}

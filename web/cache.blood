@@ -1,0 +1,249 @@
+namespace web
+
+// The Cache page: how much the cache saves, what is in it, and its settings.
+
+pub fn App.view_cache(a: App) -> str {
+    let tools = if a.cache_as_table { "" } else {
+        "${seg("cache-by", if a.cache_domains { "domain" } else { "state" }, ["state|By state", "domain|By domain"], "Group")}"
+    }
+    let switch_btn = btn(if a.cache_as_table { "Show as picture" } else { "Show as table" }, "cache-table", "", "quiet", if a.cache_as_table { "image" } else { "table" }, "")
+    let empty = btn("Empty the cache", "cache-all", "", "", "trash", if a.cache.len() == 0 { "disabled" } else { "" })
+    let h = "<h1 class=\"sr\">Cache</h1>"
+    h.push(panel("Answers from the cache", a.hit_panel(), a.span_pick("cache", "Answers from the cache"), ""))
+    h.push(panel("In the cache now", if a.cache_as_table { a.cache_table() } else { a.cache_map() }, "<div class=\"tools\">$tools$switch_btn$empty</div>", "p-cache"))
+    let times = a.time_grid(a.span_of("ctimes"), 0, if a.narrow() { 360.0 } else { 560.0 }, "From the cache")
+    let fast = panel("How fast the cache answers", if times == "" { "<p class=\"dim\">Nothing yet.</p>" } else { times }, a.span_pick("ctimes", "How fast the cache answers"), "")
+    let settings = if a.cfg.loaded { panel("Settings", a.cache_settings(), "", "") } else { "" }
+    h.push("<div class=\"side\">$settings$fast</div>")
+    h
+}
+
+priv fn cache_fact(label: str, value: str) -> str { "<div><dt>$label</dt><dd class=\"num\">$value</dd></div>" }
+
+/// How much of the span the cache answered, and what it holds now.
+priv fn App.hit_panel(a: App) -> str {
+    let s = a.span_of("cache")
+    let t = a.sums(s)
+    let entries: u64 = 0
+    let max: u64 = 0
+    let bytes: u64 = 0
+    if a.info is .Some(i) {
+        entries = i.cache_len
+        max = i.cache_max
+        bytes = i.cache_bytes
+    }
+    let h = "<dl class=\"block bare\">${cache_fact("Hit rate", pct(t.cached, t.cached + t.upstream))}${cache_fact("Answered from the cache", n0(t.cached))}${cache_fact("Entries", "${n0(entries)}<span class=\"share num\">of ${n0(max)}</span>")}${cache_fact("Memory", mb(bytes))}</dl>"
+    let now = a.spans[s].count_at
+    if now == 0 { return h }
+    let cached: Vec<u64> = []
+    let tips: Vec<str> = []
+    let most: u64 = 1
+    for i in 0..a.spans[s].count.len() {
+        let c = a.spans[s].count[i].cached
+        cached.push(c)
+        most = std.num.max(most, c)
+        tips.push("${n0(c)} from the cache")
+    }
+    let x = a.axes(s, now, most.to_f64() * 1.06, "n", 230)
+    let parts: Vec<Series> = [Series { cls: "g-cache", v: move cached }]
+    h.push(a.chart(x, stack_bars(x, parts), tips, "Answers from the cache"))
+    h
+}
+
+priv fn App.cache_settings(a: App) -> str {
+    let h = a.field_row("Entries", "How many answers are kept. 0 turns the cache off.", "cache.max_entries", "Cache entries", "text")
+    h.push(a.field_row("Keep answers at least", "Seconds.", "cache.min_ttl", "Shortest cache time", "text"))
+    if a.cfg.keys.contains("cache.prefetch") {
+        h.push(a.field_row("Refresh popular names", "0 is off. With a number such as 3, a name asked that often is refreshed before it expires.", "cache.prefetch", "Hits before a name is refreshed early", "text"))
+    }
+    if a.cfg.keys.contains("cache.serve_stale") {
+        h.push(a.switch_row("Answer with expired names", "When on, an answer that expired up to an hour ago is still given at once while a new one is fetched.", "cache.serve_stale"))
+    }
+    h
+}
+
+// ---- cache map ----
+
+/// 0 fresh, 1 near its end, 2 stale, 3 no such name.
+priv fn state_of(negative: bool, left: i64, ttl: u64) -> u64 {
+    if negative { 3 } else if left <= 0 { 2 } else if left.to_u64() * 100 < ttl * 15 { 1 } else { 0 }
+}
+
+priv fn state_class(s: u64) -> str { match s { 0 => "fresh", 1 => "expiring", 2 => "stale", _ => "negative" } }
+priv fn App.state_name(a: App, s: u64) -> str { match s { 0 => "Fresh", 1 => "Near its end", 2 => a.stale_word(), _ => "No such name" } }
+
+/// An entry past its time: "stale" only while such an answer is still given.
+priv fn App.stale_word(a: App) -> str { if a.cfg.get("cache.serve_stale") == "false" { "Expired" } else { "Stale" } }
+
+priv fn App.state_at(a: App, i: u64) -> u64 { state_of(a.cache[i].negative, a.cache[i].left, a.cache[i].ttl) }
+
+/// The last two labels of a name.
+// shortcut: no public suffix list, so "example.co.uk" groups under "co.uk".
+priv fn domain_of(name: str) -> str {
+    let dots: u64 = 0
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '.' {
+            dots += 1
+            if dots == 2 { return name[i + 1..name.len()].clone() }
+        }
+    }
+    name.clone()
+}
+
+/// The cache entries in the order the map shows them: by state then hits, or by domain, the biggest first.
+priv fn App.cache_order(a: App) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..a.cache.len() { order.push(i) }
+    if !a.cache_domains {
+        order.sort_by_key { i => (a.state_at(i) << 40) + 0xFF_FFFF_FFFF - a.cache[i].hits }
+        return order
+    }
+    let count: std.Map<str, u64> = Map.new()
+    for i in 0..a.cache.len() {
+        let d = domain_of(a.cache[i].name)
+        let n = count.lookup(d) ?? 0
+        count.insert(move d, n + 1)
+    }
+    order.sort_by { x, y =>
+        let dx = domain_of(a.cache[x].name)
+        let dy = domain_of(a.cache[y].name)
+        let nx = count.lookup(dx) ?? 0
+        let ny = count.lookup(dy) ?? 0
+        if nx != ny { ny.cmp(nx) } else { dx.cmp(dy) }
+    }
+    order
+}
+
+/// Every state has its own shape as well as its color.
+priv fn cache_cell(st: u64, heat: u64, x: u64, y: u64, size: u64, attr: str) -> str {
+    let k = size.to_f64()
+    let fx = x.to_f64()
+    let fy = y.to_f64()
+    let r = k * 0.23
+    let c = k * 0.42
+    let q = k * 0.28
+    let h = k / 2.0
+    let d = match st {
+        1 => "M${f1(fx + r)} ${f1(fy)}H${f1(fx + k - c)}L${f1(fx + k)} ${f1(fy + c)}V${f1(fy + k)}H${f1(fx)}V${f1(fy + r)}Z",
+        2 => "M${f1(fx + 1.0)} ${f1(fy + 1.0)}H${f1(fx + k - 1.0)}V${f1(fy + k - 1.0)}H${f1(fx + 1.0)}Z",
+        3 => "M${f1(fx + q)} ${f1(fy)}L${f1(fx + h)} ${f1(fy + h - q)}L${f1(fx + k - q)} ${f1(fy)}L${f1(fx + k)} ${f1(fy + q)}L${f1(fx + h + q)} ${f1(fy + h)}L${f1(fx + k)} ${f1(fy + k - q)}L${f1(fx + k - q)} ${f1(fy + k)}L${f1(fx + h)} ${f1(fy + h + q)}L${f1(fx + q)} ${f1(fy + k)}L${f1(fx)} ${f1(fy + k - q)}L${f1(fx + h - q)} ${f1(fy + h)}L${f1(fx)} ${f1(fy + q)}Z",
+        _ => "M${f1(fx + r)} ${f1(fy)}H${f1(fx + k - r)}Q${f1(fx + k)} ${f1(fy)} ${f1(fx + k)} ${f1(fy + r)}V${f1(fy + k - r)}Q${f1(fx + k)} ${f1(fy + k)} ${f1(fx + k - r)} ${f1(fy + k)}H${f1(fx + r)}Q${f1(fx)} ${f1(fy + k)} ${f1(fx)} ${f1(fy + k - r)}V${f1(fy + r)}Q${f1(fx)} ${f1(fy)} ${f1(fx + r)} ${f1(fy)}Z",
+    }
+    "<path class=\"ce ${state_class(st)} h$heat\" $attr d=\"$d\"/>"
+}
+
+priv fn App.entry_facts(a: App, i: u64) -> str {
+    let left = a.cache[i].left
+    let time = if left > 0 { "${dur(left.to_u64())} left" } else { std.text.ascii_lower_str(a.stale_word()) }
+    "${qtype_name(a.cache[i].qtype)}, $time"
+}
+
+priv fn App.cache_map(a: App) -> str {
+    if a.cache.len() == 0 { return blank("The cache is empty", "It fills again with the next queries.", "") }
+    let small = a.narrow()
+    let per: u64 = if small { 12 } else { 48 }
+    let sz: u64 = if small { 30 } else { 20 }
+    let order = a.cache_order()
+    let count: Vec<u64> = [0, 0, 0, 0]
+    let g = ""
+    let y: u64 = 0
+    let col: u64 = 0
+    let group = ""
+    for k in 0..order.len() {
+        let i = order[k]
+        let name = a.cache[i].name.clone()
+        if a.cache_domains {
+            let d = domain_of(name)
+            if k == 0 || d != group {
+                if k > 0 { y += (if col > 0 { sz } else { 0 }) + 12 }
+                let n: u64 = 0
+                for j in k..order.len() {
+                    if domain_of(a.cache[order[j]].name) != d { break }
+                    n += 1
+                }
+                g.push("<text class=\"ax\" x=\"0\" y=\"${y + 14}\">${esc(d)}, $n</text>")
+                y += 22
+                col = 0
+                group = d.clone()
+            }
+        }
+        let st = a.state_at(i)
+        count[st] += 1
+        let hits = a.cache[i].hits
+        let heat: u64 = if hits > 60 { 3 } else if hits > 8 { 2 } else if hits > 0 { 1 } else { 0 }
+        let sel = if a.cache_sel is .Some(s) { s == i } else { false }
+        let gone = a.popped == "*" || a.popped == name
+        let marks = "${if sel { "sel " } else { "" }}${if gone { "popped" } else { "" }}"
+        let cell = cache_cell(st, heat, col * sz, y, sz - 3, "data-ce=\"$i\" data-act=\"cache-one\" data-arg=\"$i\" data-tip=\"${esc(name)}|${a.entry_facts(i)}, ${n0(hits)} hits\"")
+        g.push(if marks == "" { cell } else { cell.replace("class=\"ce ", "class=\"ce $marks ") })
+        col += 1
+        if col == per {
+            col = 0
+            y += sz
+        }
+    }
+    if col > 0 { y += sz }
+    let legend = "<ul class=\"key\">"
+    for st in 0..4u64 { legend.push("<li><svg viewBox=\"0 0 17 17\" aria-hidden=\"true\">${cache_cell(st, 2, 0, 0, 17, "")}</svg>${a.state_name(st)}, ${count[st]}</li>") }
+    legend.push("</ul>")
+    let rest = if a.cache_total > a.cache.len() { " ${n0(a.cache_total - a.cache.len())} more are not drawn." } else { "" }
+    "<svg class=\"pic cachemap\" viewBox=\"0 0 ${per * sz} ${y + 2}\" tabindex=\"0\" role=\"application\" aria-label=\"${a.cache.len()} cache entries. Arrow keys move, Enter opens one.\">$g</svg><div class=\"foot\">$legend<p class=\"dim num\">${n0(a.cache_total)} of ${n0(a.cache_max)} entries.$rest Brighter cells were used more often.</p></div>"
+}
+
+pub fn App.cache_key(mut a: App, key: str) {
+    let order = a.cache_order()
+    if order.len() == 0 { return }
+    let at: Option<u64> = .None
+    if a.cache_sel is .Some(s) {
+        for k in 0..order.len() {
+            if order[k] == s { at = .Some(k) }
+        }
+    }
+    if key == "Enter" {
+        if at is .Some(k) {
+            a.pop = "cache"
+            a.cache_sel = .Some(order[k])
+        }
+        return
+    }
+    let per: u64 = if a.narrow() { 12 } else { 48 }
+    let last = order.len() - 1
+    let k = at ?? 0
+    let n = if at.is_none() { 0 } else {
+        match key {
+            "ArrowLeft" => if k > 0 { k - 1 } else { 0 },
+            "ArrowRight" => std.num.min(k + 1, last),
+            "ArrowUp" => if k > per { k - per } else { 0 },
+            "ArrowDown" => std.num.min(k + per, last),
+            _ => return,
+        }
+    }
+    a.cache_sel = .Some(order[n])
+    a.pop = ""
+    a.cmd("tip", "[data-ce=\"${order[n]}\"]", "")
+}
+
+/// The popup of one cache cell.
+pub fn App.cache_card(a: App) -> str {
+    let i = a.cache_sel ?? 0
+    if i >= a.cache.len() { return "" }
+    let name = a.cache[i].name.clone()
+    let rule = if a.cache[i].inexact || !ruleable(name) { "" } else { a.rule_button(name, false, "small") }
+    let drop = if a.cache[i].inexact { "" } else { btn("Remove from cache", "cache-drop", "$i", "small", "trash", "") }
+    "<div class=\"card\"><b class=\"mono\">${esc(name)}</b><p class=\"dim num\">${a.entry_facts(i)}, ${a.cache[i].size} bytes, ${a.cache[i].hits} hits</p><div class=\"tools\">$drop$rule</div></div>"
+}
+
+priv fn App.cache_table(a: App) -> str {
+    let order: Vec<u64> = []
+    for i in 0..a.cache.len() { order.push(i) }
+    order.sort_by_key { i => std.u64.MAX - a.cache[i].hits }
+    let rows: Vec<Vec<str>> = []
+    for k in 0..std.num.min(order.len(), 100) {
+        let i = order[k]
+        let left = a.cache[i].left
+        rows.push([esc(a.cache[i].name), qtype_name(a.cache[i].qtype), a.state_name(a.state_at(i)), if left > 0 { dur(left.to_u64()) } else { "0 s" }, "${a.cache[i].size} B", n0(a.cache[i].hits)])
+    }
+    table(["Name", "Type", "State", "Time left", "Size", "Hits"], rows)
+}

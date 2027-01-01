@@ -1,0 +1,86 @@
+namespace web
+
+// The frame around the pages: menu, popups, the confirm bar, login, and what many pages use.
+
+// Every page is always in the menu, on a phone too.
+priv fn App.pages(a: App) -> Vec<str> {
+    ["overview|Overview", "insights|Insights", "devices|Devices", "upstreams|Upstreams", "cache|Cache", "rules|Rules", "log|Log", "settings|Settings"]
+}
+
+priv fn App.theme_button(a: App, cls: str) -> str {
+    let dark = a.theme() == "dark"
+    let word = if dark { "Light theme" } else { "Dark theme" }
+    "<button type=\"button\" class=\"$cls\" data-act=\"theme-flip\">${icon(if dark { "sun" } else { "moon" })}<span class=\"label\">$word</span></button>"
+}
+
+priv fn logout_button(cls: str) -> str {
+    "<button type=\"button\" class=\"$cls\" data-act=\"logout\">${icon("out")}<span class=\"label\">Log out</span></button>"
+}
+
+priv fn App.nav_item(a: App, spec: str) -> str {
+    let p = spec.split("|")
+    let cur = if a.page == p[0] { "aria-current=\"page\"" } else { "" }
+    "<a class=\"nav-item\" href=\"#${p[0]}\" $cur title=\"${p[1]}\">${icon(p[0])}<span class=\"label\">${p[1]}</span></a>"
+}
+
+pub fn App.view_rail(a: App) -> str {
+    let out = "<div class=\"rail-head\"><div class=\"brand\">$LOGO<span>hemux</span></div>${icon_btn("Collapse menu", "collapse", "", "quiet square small rail-toggle", "chev")}</div><div class=\"nav\">"
+    for p in a.pages() { out.push(a.nav_item(p)) }
+    out.push("</div><div class=\"rail-foot\">${a.theme_button("nav-item quiet")}${logout_button("nav-item quiet")}</div>")
+    out
+}
+
+/// The menu of small screens. An icon alone still has its name for screen readers.
+pub fn App.view_tabbar(a: App) -> str {
+    let out = "<div class=\"nav\">"
+    for p in a.pages() { out.push(a.nav_item(p)) }
+    out.push("</div>")
+    out
+}
+
+pub fn App.view_pop(a: App) -> str {
+    let body = match a.pop {
+        "pause" => {
+            let m = "<div class=\"menu\" role=\"menu\">"
+            for o in ["5|5 minutes", "30|30 minutes", "120|2 hours"] {
+                let p = o.split("|")
+                m.push("<button type=\"button\" role=\"menuitem\" class=\"quiet\" data-act=\"pause\" data-arg=\"${p[0]}\">${p[1]}</button>")
+            }
+            m.push("</div>")
+            m
+        }
+        "clear" => "<div class=\"card\"><b>Clear all statistics?</b><p class=\"dim\">The log and your rules stay.</p><div class=\"tools end\">${btn("Keep them", "close-pop", "", "quiet", "", "")}${btn("Clear", "clear-yes", "", "danger", "", "")}</div></div>",
+        "dashoff" => "<div class=\"card\"><b>Turn the dashboard off?</b><p class=\"dim\">This page, the statistics and the log go away. To get them back, set <code>enabled = true</code> under <code>[dashboard]</code> in the config file and restart hemux.</p><div class=\"tools end\">${btn("Keep it on", "close-pop", "", "quiet", "", "")}${btn("Turn off", "dash-off-yes", "", "danger", "", "")}</div></div>",
+        "cache" => a.cache_card(),
+        "up" => a.up_menu(),
+        "others" => a.others_card(),
+        _ => "",
+    }
+    if body == "" { return "" }
+    "<div class=\"pop\" data-key=\"${a.pop}${a.cache_sel ?? 0}${a.up_sel}${a.others}\">$body</div>"
+}
+
+pub fn App.view_bar(a: App) -> str {
+    if a.confirm_s == 0 { return "" }
+    let what = if a.confirm_what == "" { "The new settings are in use" } else { a.confirm_what.clone() }
+    let gone = if a.confirm_s >= 60 { 0 } else { (60 - a.confirm_s) * 100 / 60 }
+    "<div class=\"trying\" role=\"alertdialog\" aria-label=\"Keep the new settings?\"><svg class=\"ring\" viewBox=\"0 0 40 40\" aria-hidden=\"true\"><circle cx=\"20\" cy=\"20\" r=\"17\"/><circle class=\"run\" cx=\"20\" cy=\"20\" r=\"17\" pathLength=\"100\" stroke-dashoffset=\"$gone\"/></svg><div class=\"grow\"><b>${esc(what)}</b><p>Still working? Keep it, or hemux goes back in <span class=\"num\">${a.confirm_s}</span> s.</p></div>${btn("Go back", "try-no", "", "quiet", "", "")}${btn("Keep", "try-yes", "", "primary", "", "")}</div>"
+}
+
+pub fn App.view_login(a: App) -> str {
+    let err = if a.login_err == "" { "" } else { "<p class=\"err\" role=\"alert\">${a.login_err}</p>" }
+    "<form class=\"login\" data-login><div class=\"brand\">$LOGO<h1>hemux</h1></div><label class=\"field\">Password<input type=\"password\" id=\"pw\" name=\"pw\" autocomplete=\"current-password\"></label>$err<button class=\"primary\">Log in</button></form>"
+}
+
+pub fn App.pause_ctl(a: App) -> str {
+    if a.paused_s > 0 {
+        return "<span class=\"paused num\">Blocking paused, ${countdown(a.paused_s)} left</span>${btn("Resume", "resume", "", "primary", "play", "")}"
+    }
+    btn("Pause blocking", "pause-menu", "", "", "stop", "aria-haspopup=\"menu\"")
+}
+
+pub fn App.rule_button(a: App, name: str, seen_blocked: bool, cls: str) -> str {
+    let blocked = blocked_now(a.cfg, name, seen_blocked)
+    let word = if blocked { "Allow" } else { "Block" }
+    btn(word, if blocked { "allow" } else { "block" }, name, cls, "", "aria-label=\"$word ${esc(name)}\"")
+}

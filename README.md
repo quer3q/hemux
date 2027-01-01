@@ -77,6 +77,8 @@ The [latest release](https://github.com/quer3q/hemux/releases/latest) has a bina
 
 The Linux binaries are static and run on any distribution. They are also in a [Docker image](#with-docker). There are none for 32-bit ARM or MIPS, because Blood cannot compile for them yet.
 
+For OpenWrt 25.12 or newer, [hemux-openwrt](https://github.com/quer3q/hemux-openwrt) has signed packages for 64-bit ARM and x86-64, with an optional LuCI page.
+
 On macOS and Windows hemux uses one DNS thread, and the dashboard shows no CPU use. Windows support is experimental, in Blood too. hemux takes the CA certificates from the Windows store there; if an encrypted upstream is refused because a root certificate is missing, set `SSL_CERT_FILE` to a bundle file.
 
 The binaries are not signed. If macOS refuses to start a downloaded one, run `xattr -d com.apple.quarantine hemux`.
